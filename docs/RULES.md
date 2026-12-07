@@ -85,5 +85,9 @@ min_daily_mean = 100      # ignore tiny series
 - Find field names with `clm-sa fields --filter 'attributes.*'`.
 - Operators are uppercase (`AND`, `OR`, `NOT`); field names are case-sensitive.
 - Text fields are tokenised and lowercased; use keyword fields for exact matches.
+- `body.message` is indexed without positions: CLM rejects a quoted phrase of several
+  words (`body.message:"Failed password"` → HTTP 400). Combine single words instead:
+  `(body.message:Failed AND body.message:password)`. Punctuation splits words:
+  `/etc/passwd` is `etc` and `passwd`. The rule preview shows such errors before saving.
 - Severity numbers follow OpenTelemetry: 9–12 INFO, 13–16 WARN, 17–20 ERROR, 21–24 FATAL.
 - No leading wildcards (`*foo`).

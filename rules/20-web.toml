@@ -3,8 +3,8 @@
 [[rule]]
 id = "web.scan.sensitive_paths"
 title = "Probing of sensitive paths on a web host"
-description = "Requests for well-known sensitive files or traversal patterns, typical of automated scanners."
-query = 'body.message:(".env" OR "wp-login.php" OR "/etc/passwd" OR ".git/config" OR "../")'
+description = "HTTP requests for well-known sensitive files (.env, wp-login.php, /etc/passwd, .git/config), typical of automated scanners. Matches words of the access log line in body.message."
+query = '(body.message:GET OR body.message:POST OR body.message:HEAD) AND (body.message:env OR body.message:phpmyadmin OR (body.message:wp AND body.message:login) OR (body.message:etc AND body.message:passwd) OR (body.message:git AND body.message:config))'
 group_by = "resource_attributes.host.name"
 interval = "5m"
 severity = "medium"

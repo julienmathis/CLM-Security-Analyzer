@@ -3,13 +3,14 @@
 # Field names follow the OpenTelemetry layout used by CLM (`body.message`,
 # `resource_attributes.host.name`, `attributes.*`). Run `clm-sa fields` to check what your
 # collectors actually send, and adapt the queries: text fields are tokenised, use keyword
-# fields for exact matches.
+# fields for exact matches. `body.message` is indexed without positions, so a quoted phrase
+# of several words is rejected by CLM: combine single words with AND instead.
 
 [[rule]]
 id = "auth.ssh.failed_login.burst"
 title = "SSH brute force: burst of failed logins on a host"
 description = "Many failed SSH authentications on one host in a short window."
-query = 'body.message:"Failed password" OR body.message:"Invalid user"'
+query = '(body.message:Failed AND body.message:password) OR (body.message:Invalid AND body.message:user)'
 group_by = "resource_attributes.host.name"
 interval = "5m"
 severity = "high"
@@ -23,7 +24,7 @@ threshold = 50
 id = "auth.ssh.failed_login.anomaly"
 title = "SSH failed logins well above the usual level for this time of week"
 description = "Catches low-and-slow brute force that stays under the static threshold but breaks the host's own history."
-query = 'body.message:"Failed password" OR body.message:"Invalid user"'
+query = '(body.message:Failed AND body.message:password) OR (body.message:Invalid AND body.message:user)'
 group_by = "resource_attributes.host.name"
 interval = "5m"
 severity = "medium"
@@ -40,7 +41,7 @@ min_count = 10
 id = "auth.ssh.accepted.new_source"
 title = "Successful SSH login from a never-seen source address"
 description = "First successful SSH login from a source address, per host. Requires the source address to be parsed into an attribute."
-query = 'body.message:"Accepted"'
+query = 'body.message:Accepted'
 group_by = "resource_attributes.host.name"
 interval = "5m"
 severity = "medium"

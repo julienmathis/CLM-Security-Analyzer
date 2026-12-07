@@ -103,8 +103,35 @@ pub struct Curve {
     pub metric: String,
     pub times: Vec<i64>,
     pub data: Vec<f64>,
-    #[serde(default)]
+    /// Group attributes. CLM sends a list of `[name, value]` pairs (`[]` when there is
+    /// no group); an object is accepted too.
+    #[serde(default, deserialize_with = "attributes_from_pairs")]
     pub attributes: serde_json::Map<String, Value>,
+}
+
+/// Reads curve attributes sent either as `[[name, value], ...]` or as an object. Entries
+/// of any other shape are ignored rather than failing the whole response.
+fn attributes_from_pairs<'de, D>(de: D) -> Result<serde_json::Map<String, Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Value::deserialize(de)? {
+        Value::Object(map) => map,
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                Value::Array(pair) => {
+                    let mut pair = pair.into_iter();
+                    match (pair.next(), pair.next(), pair.next()) {
+                        (Some(Value::String(name)), Some(value), None) => Some((name, value)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => serde_json::Map::new(),
+    })
 }
 
 impl Curve {
@@ -256,6 +283,31 @@ mod tests {
         assert_eq!(lookup(&doc, "attributes.user.name"), Some(&json!("alice")));
         assert_eq!(lookup(&doc, "body.message"), Some(&json!("hello")));
         assert_eq!(lookup(&doc, "body.missing"), None);
+    }
+
+    #[test]
+    fn curves_parse_the_attribute_shapes_clm_returns() {
+        let resp: SearchResponse = serde_json::from_value(json!({
+            "hits": [], "num_hits": 3,
+            "curves": [
+                {"metric": "log count", "times": [1_796_677_500_000_i64], "data": [1.0],
+                 "attributes": []},
+                {"metric": "count by resource_attributes.host.name",
+                 "times": [1_796_677_500_000_i64], "data": [2.0],
+                 "attributes": [["resource_attributes.host.name", "web-01"]]},
+                {"metric": "m", "times": [], "data": [], "attributes": {"service_name": "api"}},
+                {"metric": "m", "times": [], "data": [], "attributes": [["a"], 3, ["b", 1, 2]]}
+            ]
+        }))
+        .unwrap();
+        assert!(resp.curves[0].attributes.is_empty());
+        assert_eq!(
+            resp.curves[1].group_label("resource_attributes.host.name"),
+            "web-01"
+        );
+        assert_eq!(resp.curves[2].group_label("service_name"), "api");
+        assert!(resp.curves[3].attributes.is_empty());
+        assert_eq!(resp.curves[1].points().next(), Some((1_796_677_500, 2.0)));
     }
 
     #[test]
