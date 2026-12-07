@@ -1,0 +1,34 @@
+# Health of the log pipeline itself, seen from a security angle.
+
+[[rule]]
+id = "logs.volume.silence"
+title = "A service stopped logging"
+description = "A sharp drop of a service's log volume compared with its usual level: a crashed agent, or an attacker disabling logging to cover their tracks."
+query = "service_name:*"
+group_by = "service_name"
+interval = "10m"
+severity = "high"
+tags = ["attack.defense_evasion", "attack.t1562.001", "attack.t1070"]
+[rule.detection]
+type = "anomaly"
+bucket = "10m"
+seasonality = "weekly"
+direction = "down"
+sensitivity = 5.0
+min_count = 20
+
+[[rule]]
+id = "logs.errors.trend"
+title = "Error logs steadily increasing"
+description = "Daily volume of ERROR and FATAL logs (severity_number >= 17) grows steadily: a problem building up."
+query = "severity_number:[17 TO *]"
+group_by = "service_name"
+interval = "1h"
+severity = "low"
+tags = ["trend"]
+[rule.detection]
+type = "trend"
+lookback = "14d"
+min_daily_growth = 0.1
+min_r2 = 0.6
+min_daily_mean = 100

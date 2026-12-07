@@ -1,0 +1,66 @@
+# Linux authentication (sshd, sudo).
+#
+# Field names follow the OpenTelemetry layout used by CLM (`body.message`,
+# `resource_attributes.host.name`, `attributes.*`). Run `clm-sa fields` to check what your
+# collectors actually send, and adapt the queries: text fields are tokenised, use keyword
+# fields for exact matches. `body.message` is indexed without positions, so a quoted phrase
+# of several words is rejected by CLM: combine single words with AND instead.
+
+[[rule]]
+id = "auth.ssh.failed_login.burst"
+title = "SSH brute force: burst of failed logins on a host"
+description = "Many failed SSH authentications on one host in a short window."
+query = '(body.message:Failed AND body.message:password) OR (body.message:Invalid AND body.message:user)'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+tags = ["attack.credential_access", "attack.t1110", "attack.t1110.001"]
+[rule.detection]
+type = "threshold"
+window = "15m"
+threshold = 50
+
+[[rule]]
+id = "auth.ssh.failed_login.anomaly"
+title = "SSH failed logins well above the usual level for this time of week"
+description = "Catches low-and-slow brute force that stays under the static threshold but breaks the host's own history."
+query = '(body.message:Failed AND body.message:password) OR (body.message:Invalid AND body.message:user)'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "medium"
+tags = ["attack.credential_access", "attack.t1110"]
+[rule.detection]
+type = "anomaly"
+bucket = "5m"
+lookback = "28d"
+seasonality = "weekly"
+sensitivity = 5.0
+min_count = 10
+
+[[rule]]
+id = "auth.ssh.accepted.new_source"
+title = "Successful SSH login from a never-seen source address"
+description = "First successful SSH login from a source address, per host. Requires the source address to be parsed into an attribute."
+query = 'body.message:Accepted'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "medium"
+tags = ["attack.initial_access", "attack.lateral_movement", "attack.t1078", "attack.t1021.004"]
+[rule.detection]
+type = "new_value"
+field = "attributes.source.address"
+learning_period = "14d"
+
+[[rule]]
+id = "auth.sudo.new_user"
+title = "sudo used by an account never seen using it on this host"
+description = "Requires the user name to be parsed into attributes.user.name."
+query = "body.message:sudo"
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "medium"
+tags = ["attack.privilege_escalation", "attack.t1548.003"]
+[rule.detection]
+type = "new_value"
+field = "attributes.user.name"
+learning_period = "14d"

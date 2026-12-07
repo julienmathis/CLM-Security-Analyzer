@@ -1,0 +1,31 @@
+# Web servers and reverse proxies.
+
+[[rule]]
+id = "web.scan.sensitive_paths"
+title = "Probing of sensitive paths on a web host"
+description = "HTTP requests for well-known sensitive files (.env, wp-login.php, /etc/passwd, .git/config), typical of automated scanners. Matches words of the access log line in body.message."
+query = '(body.message:GET OR body.message:POST OR body.message:HEAD) AND (body.message:env OR body.message:phpmyadmin OR (body.message:wp AND body.message:login) OR (body.message:etc AND body.message:passwd) OR (body.message:git AND body.message:config))'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "medium"
+tags = ["attack.reconnaissance", "attack.t1595.003"]
+[rule.detection]
+type = "threshold"
+window = "10m"
+threshold = 20
+
+[[rule]]
+id = "web.http.client_errors.anomaly"
+title = "Unusual volume of HTTP 4xx responses"
+description = "Scanning, enumeration or credential stuffing usually shows up as a burst of 4xx."
+query = "attributes.http.response.status_code:[400 TO 499]"
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "low"
+tags = ["attack.reconnaissance", "attack.t1595"]
+[rule.detection]
+type = "anomaly"
+bucket = "5m"
+seasonality = "weekly"
+sensitivity = 5.0
+min_count = 50

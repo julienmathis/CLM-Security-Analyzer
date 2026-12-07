@@ -1,0 +1,9 @@
+target/
+.git/
+secrets/
+config/config.toml
+*.db
+*.db-*
+.env*
+data/
+ui/node_modules/

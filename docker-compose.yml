@@ -1,0 +1,31 @@
+# Turnkey run with a hardened runtime profile:
+#   docker compose up -d --build
+#   docker compose exec clm-sa clm-sa admin-token     # token for the web interface
+#   open http://127.0.0.1:8080
+# Configuration, rules and secrets are then managed from the interface and kept in the
+# clm-sa-state volume.
+services:
+  clm-sa:
+    build: .
+    image: clm-security-analyzer:dev
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      CLM_SA_LOG: info
+      # Optional: provide the admin token instead of letting the engine generate one.
+      # CLM_SA_ADMIN_TOKEN_FILE: /run/secrets/clm_sa_admin_token
+    volumes:
+      - clm-sa-state:/var/lib/clm-sa
+    ports:
+      # Localhost only: put a TLS reverse proxy in front for remote access.
+      - "127.0.0.1:8080:8080"
+
+volumes:
+  clm-sa-state:

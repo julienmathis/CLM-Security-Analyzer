@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: fmt, clippy, test
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml pins the toolchain; rustup installs it on first use.
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  supply-chain:
+    name: cargo-deny
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
+  image:
+    name: container image
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [check]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --tag clm-security-analyzer:ci .
+      - name: Image starts unconfigured and protects its interface
+        env:
+          CLM_SA_ADMIN_TOKEN: ci-admin-token-not-a-secret
+        run: |
+          docker run --detach --name clm-sa --read-only --cap-drop ALL \
+            --env CLM_SA_ADMIN_TOKEN --tmpfs /var/lib/clm-sa:uid=65532,gid=65532 \
+            --publish 127.0.0.1:8080:8080 clm-security-analyzer:ci
+          trap 'docker logs clm-sa; docker rm --force clm-sa' EXIT
+          curl --silent --fail --retry 15 --retry-all-errors --retry-delay 1 \
+            http://127.0.0.1:8080/healthz
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            http://127.0.0.1:8080/api/status)" = 401
+          curl --silent --fail --header "Authorization: Bearer $CLM_SA_ADMIN_TOKEN" \
+            http://127.0.0.1:8080/api/status | grep --quiet '"state":"unconfigured"'
