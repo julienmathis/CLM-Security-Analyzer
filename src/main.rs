@@ -15,9 +15,12 @@ use clm_security_analyzer::clm::ClmClient;
 use clm_security_analyzer::config::Config;
 use clm_security_analyzer::engine::Engine;
 use clm_security_analyzer::metrics::Metrics;
+use clm_security_analyzer::runtime::{self, Shared};
+use clm_security_analyzer::server::auth;
 use clm_security_analyzer::sink::SinkSet;
 use clm_security_analyzer::store::Store;
 use clm_security_analyzer::{rules, server};
+use secrecy::ExposeSecret as _;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -25,14 +28,16 @@ use clm_security_analyzer::{rules, server};
     about = "Periodic security analysis of Centreon Log Management logs"
 )]
 struct Cli {
-    /// Configuration file.
-    #[arg(
-        short,
-        long,
-        env = "CLM_SA_CONFIG",
-        default_value = "/etc/clm-sa/config.toml"
-    )]
-    config: PathBuf,
+    /// Data directory: state database, configuration and rules written by the
+    /// administration interface, generated secrets.
+    #[arg(long, env = "CLM_SA_DATA_DIR", default_value = "/var/lib/clm-sa")]
+    data_dir: PathBuf,
+    /// Configuration file [default: <data-dir>/config.toml].
+    #[arg(short, long, env = "CLM_SA_CONFIG")]
+    config: Option<PathBuf>,
+    /// Listen address of the HTTP endpoint, overriding `server.listen`.
+    #[arg(long, env = "CLM_SA_LISTEN")]
+    listen: Option<std::net::SocketAddr>,
     /// Format of operational logs (written to stderr).
     #[arg(long, env = "CLM_SA_LOG_FORMAT", value_enum, default_value_t = LogFormat::Json)]
     log_format: LogFormat,
@@ -60,6 +65,8 @@ enum Command {
         #[arg(long)]
         filter: Option<String>,
     },
+    /// Print the administration interface token (generated on first use).
+    AdminToken,
     /// Probe the local health endpoint (used as the container health check).
     Healthcheck {
         #[arg(long, default_value = "http://127.0.0.1:8080/healthz")]
@@ -92,17 +99,32 @@ fn init_tracing(format: LogFormat) {
     }
 }
 
+impl Cli {
+    fn config_path(&self) -> PathBuf {
+        self.config
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("config.toml"))
+    }
+}
+
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
-    match cli.command {
-        Command::Healthcheck { url } => healthcheck(&url).await,
+    match &cli.command {
+        Command::Healthcheck { url } => healthcheck(url).await,
+        Command::AdminToken => {
+            let (token, _) = auth::resolve_admin_token(&cli.data_dir)
+                .context("cannot read or create the admin token")?;
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{}", token.expose_secret())?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Validate => {
-            let config = Config::load(&cli.config)?;
+            let config = Config::load(&cli.config_path())?;
             let rules = rules::load_dir(&config.engine.rules_dir)?;
             tracing::info!(rules = rules.len(), "configuration and rules are valid");
             Ok(ExitCode::SUCCESS)
         }
         Command::Fields { filter } => {
-            let config = Config::load(&cli.config)?;
+            let config = Config::load(&cli.config_path())?;
             let client = build_client(&config, Arc::new(Metrics::default()))?;
             let fields = client.field_capabilities(filter.as_deref()).await?;
             let mut out = std::io::stdout().lock();
@@ -129,7 +151,7 @@ fn build_client(config: &Config, metrics: Arc<Metrics>) -> Result<ClmClient> {
 }
 
 fn build_engine(cli: &Cli) -> Result<(Engine, Config)> {
-    let config = Config::load(&cli.config)?;
+    let config = Config::load(&cli.config_path())?;
     let rules = rules::load_dir(&config.engine.rules_dir)?;
     let metrics = Arc::new(Metrics::default());
     let client = build_client(&config, Arc::clone(&metrics))?;
@@ -154,34 +176,55 @@ fn build_engine(cli: &Cli) -> Result<(Engine, Config)> {
 }
 
 async fn run(cli: &Cli) -> Result<ExitCode> {
-    let (engine, config) = build_engine(cli)?;
-    let metrics = Arc::clone(engine.metrics());
+    let config_path = cli.config_path();
+    let shared = Shared::new(&config_path, &cli.data_dir, Arc::new(Metrics::default()));
+    // Server settings are read once: changing them needs a restart.
+    let (config, config_error) = shared.config_or_template();
+    if let Some(error) = config_error {
+        tracing::error!(%error, config = %config_path.display(), "configuration unusable");
+    }
     let (stop_tx, stop_rx) = watch::channel(false);
 
     let server = if config.server.enabled {
-        // Ready means: a cycle completed recently (ten ticks, at least ten minutes).
-        let stale = (config.engine.tick * 10).max(Duration::from_secs(600));
-        let stale_secs = i64::try_from(stale.as_secs()).unwrap_or(i64::MAX);
-        let listen = config.server.listen;
+        let admin_token = if config.server.ui {
+            let (token, source) = auth::resolve_admin_token(&cli.data_dir)
+                .context("cannot read or create the admin token")?;
+            match source {
+                auth::TokenSource::DataDir(path, true) => tracing::warn!(
+                    path = %path.display(),
+                    "administration token generated: print it with `clm-sa admin-token`"
+                ),
+                auth::TokenSource::DataDir(path, false) => {
+                    tracing::info!(path = %path.display(), "administration token loaded");
+                }
+                auth::TokenSource::EnvFile(_) | auth::TokenSource::Env => {
+                    tracing::info!("administration token read from the environment");
+                }
+            }
+            Some(token)
+        } else {
+            None
+        };
+        let listen = cli.listen.unwrap_or(config.server.listen);
         let listener = server::bind(listen)
             .await
             .with_context(|| format!("cannot listen on {listen}"))?;
         Some(tokio::spawn(server::serve(
             listener,
-            metrics,
-            stale_secs,
+            Arc::clone(&shared),
+            admin_token,
             stop_rx.clone(),
         )))
     } else {
         None
     };
 
-    let engine_task = tokio::spawn(Arc::new(engine).run(stop_rx));
+    let supervisor = tokio::spawn(runtime::supervise(shared, stop_rx));
     shutdown_signal().await?;
     tracing::info!("stop signal received");
     let _ = stop_tx.send(true);
 
-    engine_task.await.context("engine task failed")?;
+    supervisor.await.context("supervisor task failed")?;
     if let Some(server) = server {
         server.await.context("server task failed")??;
     }

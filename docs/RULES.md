@@ -3,6 +3,10 @@
 Rules are TOML files in the rules directory (`engine.rules_dir`). Each file holds one or
 more `[[rule]]` tables. Validate with `clm-sa validate`.
 
+The web interface (*Rules*) edits the same files: a new rule goes to `<id>.toml`, an edit
+rewrites the rule's file (other rules of that file are kept, comments are not). Use its
+*Live preview* to check a query against the last 24 hours before saving.
+
 ## Common fields
 
 | Field | Required | Description |

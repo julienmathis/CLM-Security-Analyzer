@@ -1,0 +1,299 @@
+//! End-to-end tests of the HTTP server and the supervisor, over a real socket.
+
+use std::sync::Arc;
+
+use reqwest::{Client, StatusCode};
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use super::{bind, serve};
+use crate::metrics::Metrics;
+use crate::runtime::{Shared, supervise};
+
+const TOKEN: &str = "test-admin-token-0123456789";
+
+struct Harness {
+    base: String,
+    http: Client,
+    shared: Arc<Shared>,
+    _dir: tempfile::TempDir,
+    _stop: watch::Sender<bool>,
+}
+
+impl Harness {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(
+            &dir.path().join("config.toml"),
+            dir.path(),
+            Arc::new(Metrics::default()),
+        );
+        let (stop, rx) = watch::channel(false);
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve(
+            listener,
+            Arc::clone(&shared),
+            Some(SecretString::from(TOKEN)),
+            rx.clone(),
+        ));
+        tokio::spawn(supervise(Arc::clone(&shared), rx));
+        Self {
+            base,
+            http: Client::new(),
+            shared,
+            _dir: dir,
+            _stop: stop,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = self.http.request(method, self.url(path)).bearer_auth(TOKEN);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    }
+
+    /// Waits until the supervisor published a first status.
+    async fn settled(&self) {
+        for _ in 0..100 {
+            let (_, v) = self.call(reqwest::Method::GET, "/api/status", None).await;
+            if v["engine"]["state"] != "starting" {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("supervisor did not start");
+    }
+}
+
+fn settings(org: &str, api_key: Option<&str>) -> Value {
+    let mut v = json!({
+        "clm": {
+            "base_url": "https://api.euwest1.obs.mycentreon.com/",
+            "org": org,
+            "timeout": "30s",
+            "max_concurrency": 4,
+            "max_retries": 3
+        },
+        "engine": {
+            "tick": "30s",
+            "ingestion_delay": "2m",
+            "max_catchup": "1d",
+            "evidence_samples": 3,
+            "evidence_max_chars": 512
+        },
+        "storage": { "retention": "90d" },
+        "stdout": { "enabled": true, "min_severity": "low" },
+        "webhook": { "enabled": false, "min_severity": "medium", "timeout": "10s" }
+    });
+    if let Some(key) = api_key {
+        v["api_key"] = json!(key);
+    }
+    v
+}
+
+#[tokio::test]
+async fn api_requires_the_admin_token_and_pages_carry_security_headers() {
+    let h = Harness::start().await;
+    let health = h.http.get(h.url("/healthz")).send().await.unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    let csp = health.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("script-src 'self'") && csp.contains("frame-ancestors 'none'"));
+
+    let anonymous = h.http.get(h.url("/api/status")).send().await.unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let wrong = h
+        .http
+        .get(h.url("/api/status"))
+        .bearer_auth("not-the-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    let index = h.http.get(h.url("/")).send().await.unwrap();
+    assert_eq!(index.status(), StatusCode::OK);
+    assert!(index.text().await.unwrap().contains("/assets/app.js"));
+    let js = h.http.get(h.url("/assets/app.js")).send().await.unwrap();
+    assert!(
+        js.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+    let missing = h
+        .http
+        .get(h.url("/assets/../Cargo.toml"))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(missing.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn setup_through_the_interface_starts_the_engine() {
+    let h = Harness::start().await;
+    h.settled().await;
+    let (_, status) = h.call(reqwest::Method::GET, "/api/status", None).await;
+    assert_eq!(status["engine"]["state"], "unconfigured");
+    assert_eq!(
+        h.call(reqwest::Method::GET, "/readyz", None).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Default rules are installed before the setup, so they can be reviewed.
+    let (_, rules) = h.call(reqwest::Method::GET, "/api/rules", None).await;
+    assert!(rules["rules"].as_array().unwrap().len() >= 8);
+
+    // A key is mandatory, plain HTTP is refused.
+    let (code, _) = h
+        .call(
+            reqwest::Method::PUT,
+            "/api/settings",
+            Some(settings("acme", None)),
+        )
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    let mut insecure = settings("acme", Some("k"));
+    insecure["clm"]["base_url"] = json!("http://api.example.test");
+    let (code, _) = h
+        .call(reqwest::Method::PUT, "/api/settings", Some(insecure))
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let secret = "super-secret-api-key-value";
+    let (code, status) = h
+        .call(
+            reqwest::Method::PUT,
+            "/api/settings",
+            Some(settings("acme", Some(secret))),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{status}");
+    assert_eq!(status["engine"]["state"], "running", "{status}");
+    assert_eq!(status["org"], "acme");
+
+    let (_, view) = h.call(reqwest::Method::GET, "/api/settings", None).await;
+    assert_eq!(view["api_key_source"], "config_file");
+    assert_eq!(
+        view["clm"]["base_url"],
+        "https://api.euwest1.obs.mycentreon.com"
+    );
+    assert!(
+        !view.to_string().contains(secret),
+        "the key must never be sent back"
+    );
+
+    let key_file = h.shared.data_dir.join("secrets").join("clm_api_key");
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), secret);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let config = std::fs::read_to_string(&h.shared.config_path).unwrap();
+    assert!(!config.contains(secret));
+
+    // Saving again without a key keeps the stored one.
+    let (code, status) = h
+        .call(
+            reqwest::Method::PUT,
+            "/api/settings",
+            Some(settings("acme-2", None)),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{status}");
+    assert_eq!(status["org"], "acme-2");
+}
+
+#[tokio::test]
+async fn rules_can_be_created_toggled_and_deleted() {
+    let h = Harness::start().await;
+    h.settled().await;
+    let rule = json!({
+        "id": "test.custom.rule",
+        "title": "Custom rule",
+        "query": "body.message:\"denied\"",
+        "interval": "5m",
+        "severity": "high",
+        "tags": ["attack.t1078"],
+        "enabled": true,
+        "detection": { "type": "threshold", "window": "10m", "threshold": 5 }
+    });
+    let (code, body) = h
+        .call(reqwest::Method::POST, "/api/rules", Some(rule.clone()))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["entry"]["file"], "test.custom.rule.toml");
+
+    let (code, _) = h
+        .call(reqwest::Method::POST, "/api/rules", Some(rule.clone()))
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+
+    let mut disabled = rule.clone();
+    disabled["enabled"] = json!(false);
+    let (code, _) = h
+        .call(
+            reqwest::Method::PUT,
+            "/api/rules/test.custom.rule",
+            Some(disabled),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, rules) = h.call(reqwest::Method::GET, "/api/rules", None).await;
+    let stored = rules["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["rule"]["id"] == "test.custom.rule")
+        .unwrap();
+    assert_eq!(stored["rule"]["enabled"], false);
+
+    let mut invalid = rule.clone();
+    invalid["interval"] = json!("10s");
+    let (code, _) = h
+        .call(
+            reqwest::Method::PUT,
+            "/api/rules/test.custom.rule",
+            Some(invalid),
+        )
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (code, _) = h
+        .call(reqwest::Method::DELETE, "/api/rules/test.custom.rule", None)
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _) = h
+        .call(reqwest::Method::DELETE, "/api/rules/test.custom.rule", None)
+        .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    // Preview needs a configured connection.
+    let (code, _) = h
+        .call(reqwest::Method::POST, "/api/rules/preview", Some(rule))
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+}

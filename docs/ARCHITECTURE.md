@@ -58,7 +58,10 @@ flowchart LR
         SUP --> ST
         SUP --> K[Sinks<br/>stdout JSONL / webhook]
         H[/healthz /readyz /metrics/]
+        UI[Web interface + /api<br/>server/*] -->|edit files, reload| SV[Supervisor<br/>runtime.rs]
+        SV -->|build / restart| S
     end
+    U((Admin)) -->|bearer token| UI
     C -->|HTTPS + X-Api-Key| API[(CLM REST API)]
     R[rules/*.toml] --> S
 ```
@@ -73,7 +76,10 @@ flowchart LR
 | `stats` | Pure statistics: median/MAD baseline, seasonal sampling, linear regression. |
 | `store` | SQLite (WAL) state: checkpoints, series, seen values, findings. |
 | `sink` | Finding delivery. stdout carries findings only; operational logs go to stderr. |
-| `server` | Health, readiness, Prometheus metrics. |
+| `server` | Health, readiness, Prometheus metrics; the web interface and its JSON API. |
+| `runtime` | Supervisor: builds the engine from the files on disk, restarts it when the interface changes them; `unconfigured` / `error` / `running` states. |
+| `rulebook` | Rule files edited from the interface: validation of the whole set, atomic rewrites, seeding of the shipped rules. |
+| `fsutil` | Atomic writes with restrictive modes, CSPRNG tokens, constant-time comparison. |
 
 ## Processing model
 
@@ -103,11 +109,35 @@ before delivery makes delivery idempotent across restarts (at-least-once). Per r
 group, `suppress_for` prevents alert storms. Rule definitions are hashed: changing a rule's
 query, grouping or detection resets its history, so baselines never mix two meanings.
 
+## Web interface
+
+A single-page application embedded in the binary (`ui/`, plain JavaScript, no build step,
+no third-party code), served on the same port as the health endpoints. It covers the whole
+setup — CLM connection with a connection test, analysis and delivery settings, rules
+(create, edit, enable, preview over the last 24 h), and findings with their evidence.
+
+- **Files stay the source of truth.** The interface writes `config.toml`, the rule files
+  and the secrets in the data directory, then asks the supervisor to rebuild the engine;
+  the response carries the new engine state. Without a configuration the process starts
+  `unconfigured` and only serves the interface.
+- **Authentication**: one admin token (bearer header, kept in the tab's `sessionStorage`,
+  never in a cookie, so no CSRF). From `CLM_SA_ADMIN_TOKEN_FILE` / `CLM_SA_ADMIN_TOKEN`, or
+  generated (256 bits, CSPRNG) into `secrets/admin_token`; `clm-sa admin-token` prints it,
+  it is never logged. Rejected requests are delayed.
+- **Secrets are write-only**: the API accepts a new API key or webhook URL and only reports
+  whether one is set.
+- **Browser hardening**: strict CSP (`default-src 'none'`, scripts and styles from self
+  only), `X-Frame-Options: DENY`, `no-store`, `no-referrer`. Log content is attacker
+  controlled: the DOM is built with `textContent` only, never `innerHTML`.
+- No TLS in the binary: published on localhost by default; use a TLS reverse proxy (and
+  network restrictions) for remote access.
+
 ## Deployment
 
-Single static-ish binary (`clm-sa`) in a distroless, non-root image; state on a volume
-(`/var/lib/clm-sa`); configuration and rules mounted read-only; API key as a mounted
-secret (`CLM_API_KEY_FILE`). Runtime hardening in `docker-compose.yml`: read-only root FS,
+Single static-ish binary (`clm-sa`) in a distroless, non-root image. Turnkey mode: one
+volume (`/var/lib/clm-sa`) holds the configuration, rules, secrets and state, all managed
+from the interface. Configuration-as-code mode: configuration and rules mounted read-only,
+API key as a mounted secret (`CLM_API_KEY_FILE`). Runtime hardening in `docker-compose.yml`: read-only root FS,
 all capabilities dropped, `no-new-privileges`, memory/pids limits. The health check is the
 binary itself (`clm-sa healthcheck`), as the image has no shell.
 
@@ -121,6 +151,7 @@ TimescaleDB) becomes relevant for multi-instance / multi-tenant operation.
 
 - [x] API client, rule engine, four detectors, SQLite state, stdout/webhook sinks.
 - [x] Health/metrics endpoint, hardened container, CI with supply-chain checks.
+- [x] Turnkey web interface: setup, rules with live preview, findings.
 - [ ] Validate the open points above against a live tenant; adjust queries in `rules/` to
       the fields actually collected (`clm-sa fields`).
 - [ ] Rule tests: replay fixtures (recorded API responses) per shipped rule.
@@ -144,9 +175,15 @@ TimescaleDB) becomes relevant for multi-instance / multi-tenant operation.
   few thousand templates; *new* and *rare* templates become signals of their own.
 - **Local LLM, off the hot path**: classify each *new template* once (security relevance,
   ATT&CK mapping) and cache the verdict — cost scales with novelty, not volume; triage
-  findings (summary, likely explanation). Small open models through Ollama / llama.cpp
-  (3–8B general models, or a security-tuned one such as Foundation-sec-8B), keeping logs
-  in-house. CLM's own `log-analysis/summary` endpoint is an alternative.
+  findings (summary, likely explanation). The engine talks to an OpenAI-compatible
+  endpoint (Ollama, llama.cpp server, vLLM) run as a sidecar container, so the model is
+  swappable and the engine image stays small. Candidates: Qwen3 8B/14B or gpt-oss-20b
+  (Apache-2.0, good JSON output) as default; Qwen3 4B / Gemma 3 4B on CPU only; a
+  security-tuned model such as Foundation-sec-8B for triage. CLM's own
+  `log-analysis/summary` endpoint is a zero-infrastructure alternative; a hosted model is
+  an option only where logs may leave the premises.
+- Log content in prompts is attacker controlled (prompt injection): strict JSON output
+  validated against a schema, no tool use, bounded input.
 - LLM output is advisory metadata on findings; it never suppresses or creates a finding
   on its own.
 

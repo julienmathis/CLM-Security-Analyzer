@@ -1,8 +1,10 @@
-# CLM Security Analyzer configuration.
+# CLM Security Analyzer configuration, for configuration-as-code deployments.
+# (In turnkey mode the web interface writes this file in the data directory.)
 #
 # Secrets never go in this file:
-#   - CLM API key: CLM_API_KEY_FILE (path to a mounted secret, preferred) or CLM_API_KEY.
-#   - Webhook URL: the environment variable named by `url_env`.
+#   - CLM API key: CLM_API_KEY_FILE (path to a mounted secret, preferred), the file named
+#     by `clm.api_key_file`, or CLM_API_KEY.
+#   - Webhook URL: the environment variable named by `url_env`, or the file `url_file`.
 # Durations accept s, m, h, d, w (e.g. "90s", "5m", "1h30m", "28d").
 
 [clm]
@@ -15,7 +17,7 @@ max_concurrency = 4
 max_retries = 3
 
 [engine]
-rules_dir = "/etc/clm-sa/rules"
+rules_dir = "/var/lib/clm-sa/rules"
 tick = "30s"
 # Logs younger than this are not analysed yet, so late ingestion is not missed.
 ingestion_delay = "2m"
@@ -31,6 +33,8 @@ retention = "90d"
 [server]
 enabled = true
 listen = "0.0.0.0:8080"
+# Web interface and its API (admin token required). Health and metrics stay available.
+ui = true
 
 [[sinks]]
 type = "stdout"
@@ -38,6 +42,6 @@ min_severity = "info"
 
 # [[sinks]]
 # type = "webhook"
-# url_env = "CLM_SA_WEBHOOK_URL"
+# url_env = "CLM_SA_WEBHOOK_URL"   # or: url_file = "/run/secrets/webhook_url"
 # min_severity = "medium"
 # timeout = "10s"

@@ -44,11 +44,12 @@ pub enum RuleError {
     Empty(PathBuf),
 }
 
-#[derive(Debug, Deserialize)]
+/// Content of a rule file: a list of `[[rule]]` tables.
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuleFile {
+pub(crate) struct RuleFile {
     #[serde(default)]
-    rule: Vec<Rule>,
+    pub(crate) rule: Vec<Rule>,
 }
 
 /// A detection rule.
@@ -58,24 +59,28 @@ pub struct Rule {
     /// Stable identifier, e.g. `auth.ssh.bruteforce`. Changing it resets the rule's history.
     pub id: String,
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     /// Quickwit query selecting the relevant logs.
     pub query: String,
     /// Optional field to split the analysis by (host, service, user...).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_by: Option<String>,
     /// How often the rule is evaluated.
     #[serde(with = "crate::duration::as_str")]
     pub interval: Duration,
     pub severity: Severity,
     /// Free-form tags; MITRE ATT&CK references use the `attack.tXXXX` convention.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Minimum delay between two findings for the same rule and group.
-    #[serde(with = "crate::duration::option_as_str", default)]
+    #[serde(
+        with = "crate::duration::option_as_str",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub suppress_for: Option<Duration>,
     pub detection: Detection,
 }
@@ -315,8 +320,28 @@ pub fn is_valid_rule_id(id: &str) -> bool {
         })
 }
 
-/// Loads and validates every `*.toml` file of `dir`, in file name order.
+/// Loads and validates every `*.toml` file of `dir`, in file name order. An empty
+/// directory is an error: it is almost always a mounting mistake.
 pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, RuleError> {
+    let rules = load_dir_allow_empty(dir)?;
+    if rules.is_empty() {
+        return Err(RuleError::Empty(dir.to_path_buf()));
+    }
+    Ok(rules)
+}
+
+/// Like [`load_dir`], but an empty directory yields no rules (the administration
+/// interface may legitimately delete them all).
+pub fn load_dir_allow_empty(dir: &Path) -> Result<Vec<Rule>, RuleError> {
+    Ok(load_files(dir)?
+        .into_iter()
+        .flat_map(|(_, rules)| rules)
+        .collect())
+}
+
+/// Loads every rule file of `dir`, keeping track of which file holds which rules.
+/// Rule ids must be unique across files.
+pub(crate) fn load_files(dir: &Path) -> Result<Vec<(PathBuf, Vec<Rule>)>, RuleError> {
     let dir_err = |source| RuleError::Dir {
         path: dir.to_path_buf(),
         source,
@@ -329,24 +354,20 @@ pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, RuleError> {
         .collect();
     files.sort();
 
-    let mut rules = Vec::new();
+    let mut out = Vec::with_capacity(files.len());
     let mut ids = HashSet::new();
     for path in files {
-        for rule in parse_file(&path)? {
-            if !ids.insert(rule.id.clone()) {
-                return Err(RuleError::Invalid {
-                    id: rule.id,
-                    path,
-                    reason: "duplicate rule id".into(),
-                });
-            }
-            rules.push(rule);
+        let rules = parse_file(&path)?;
+        if let Some(dup) = rules.iter().find(|r| !ids.insert(r.id.clone())) {
+            return Err(RuleError::Invalid {
+                id: dup.id.clone(),
+                path,
+                reason: "duplicate rule id".into(),
+            });
         }
+        out.push((path, rules));
     }
-    if rules.is_empty() {
-        return Err(RuleError::Empty(dir.to_path_buf()));
-    }
-    Ok(rules)
+    Ok(out)
 }
 
 fn parse_file(path: &Path) -> Result<Vec<Rule>, RuleError> {

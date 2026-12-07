@@ -75,6 +75,12 @@ impl Engine {
         }
     }
 
+    /// Number of enabled rules.
+    #[must_use]
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
     /// Shared metrics handle.
     #[must_use]
     pub fn metrics(&self) -> &Arc<Metrics> {

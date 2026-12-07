@@ -62,7 +62,24 @@ copy as little log content as possible, and stay robust to malformed or huge res
   and a total timeout. Retries are bounded, exponential with jitter, honour `Retry-After`,
   and never retry authentication errors.
 
-## 6. Container
+## 6. Web interface
+
+- Every `/api` route sits behind the admin token middleware; only `/healthz`, `/readyz`,
+  `/metrics` and the static files are public. A new route is authenticated unless there is
+  a written reason.
+- Secrets are write-only: accepted by the API, written with `fsutil::write_atomic` and
+  `SECRET_MODE` (0600), never returned, logged or put in an error message. Request types
+  that carry secrets do not implement `Debug`.
+- Validate everything server-side (the browser is not a trust boundary): the full config
+  goes through `Config::validate`, rules through `Rule::validate` and the whole-set checks
+  of `Rulebook`, before anything is written.
+- Frontend: no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval` or inline handlers;
+  build the DOM with the `h()` helper (`textContent`). No third-party script, font or
+  CDN: the CSP (`default-src 'none'`) must stay as strict. Inline styles only through
+  CSSOM (`el.style`), never the `style` attribute.
+- The bearer token stays in `sessionStorage`; no cookies (no CSRF surface).
+
+## 7. Container
 
 - Multi-stage build, distroless `nonroot` runtime: no shell, no package manager, UID
   65532. Read-only root filesystem, all capabilities dropped, `no-new-privileges`, memory
@@ -70,7 +87,7 @@ copy as little log content as possible, and stay robust to malformed or huge res
 - Base images pinned by digest in CI (Renovate/Dependabot bump them). `--locked` builds.
 - The health endpoint exposes no data beyond counters; bind it to localhost when published.
 
-## 7. Supply chain
+## 8. Supply chain
 
 - `Cargo.lock` is committed; CI builds with `--locked`.
 - `cargo deny check` must pass: RustSec advisories (including *unmaintained*), license
@@ -82,7 +99,7 @@ copy as little log content as possible, and stay robust to malformed or huge res
 - GitHub Actions: third-party actions pinned to a full SHA, `permissions:` per job,
   `persist-credentials: false`, no `${{ }}` inside `run:`.
 
-## 8. Code quality
+## 9. Code quality
 
 - Toolchain pinned in `rust-toolchain.toml`; edition 2024.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (with `pedantic`), and
@@ -97,7 +114,7 @@ copy as little log content as possible, and stay robust to malformed or huge res
 - Every new detector or rule type ships with tests for: fires, does not fire, not enough
   data. Every shipped rule file is parsed and validated by the test suite.
 
-## 9. Detection content
+## 10. Detection content
 
 - Rules live in `rules/*.toml`, one theme per file, ids `domain.subject.behaviour`.
 - Tag MITRE ATT&CK techniques (`attack.t1110`) and tactics.
@@ -105,7 +122,7 @@ copy as little log content as possible, and stay robust to malformed or huge res
   `attributes.user.name`).
 - Respect source licenses when porting rules (see `docs/ARCHITECTURE.md`).
 
-## 10. Commits and reviews
+## 11. Commits and reviews
 
 - Conventional commits. Never mention vulnerabilities in branch names, commit messages or
   PR titles/bodies.

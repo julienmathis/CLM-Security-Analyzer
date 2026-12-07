@@ -3,13 +3,14 @@
 //! Standard output carries findings only (JSON lines); operational logs go to stderr.
 
 use std::io::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Client, Url};
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::config::SinkConfig;
+use crate::config::{SinkConfig, read_bounded};
 use crate::finding::{Finding, Severity};
 use crate::metrics::Metrics;
 
@@ -61,12 +62,17 @@ impl SinkSet {
                 }),
                 SinkConfig::Webhook {
                     url_env,
+                    url_file,
                     min_severity,
                     timeout,
                     allow_insecure_http,
                 } => Ok(Sink {
                     min_severity: *min_severity,
-                    target: webhook(url_env, *timeout, *allow_insecure_http)?,
+                    target: webhook(
+                        &webhook_url(url_env.as_deref(), url_file.as_deref())?,
+                        *timeout,
+                        *allow_insecure_http,
+                    )?,
                 }),
             })
             .collect::<Result<_, SinkError>>()?;
@@ -89,19 +95,29 @@ impl SinkSet {
     }
 }
 
+/// Reads a webhook URL from its environment variable or secret file.
+fn webhook_url(url_env: Option<&str>, url_file: Option<&Path>) -> Result<SecretString, SinkError> {
+    let raw = match (url_env, url_file) {
+        (Some(name), _) => std::env::var(name)
+            .map_err(|_| SinkError::Config(format!("environment variable {name} is not set")))?,
+        (None, Some(path)) => read_bounded(path).map_err(|e| SinkError::Config(e.to_string()))?,
+        (None, None) => return Err(SinkError::Config("webhook URL source missing".into())),
+    };
+    Ok(SecretString::from(raw.trim().to_owned()))
+}
+
 fn webhook(
-    url_env: &str,
+    raw: &SecretString,
     timeout: Duration,
     allow_insecure_http: bool,
 ) -> Result<Target, SinkError> {
-    let raw = std::env::var(url_env)
-        .map_err(|_| SinkError::Config(format!("environment variable {url_env} is not set")))?;
-    let url = Url::parse(raw.trim())
-        .map_err(|_| SinkError::Config(format!("{url_env} does not hold a valid URL")))?;
+    // Error messages never repeat the URL: it may embed a token.
+    let url = Url::parse(raw.expose_secret())
+        .map_err(|_| SinkError::Config("the webhook URL is not a valid URL".into()))?;
     if url.scheme() != "https" && !(allow_insecure_http && url.scheme() == "http") {
-        return Err(SinkError::Config(format!(
-            "{url_env} must be an https:// URL"
-        )));
+        return Err(SinkError::Config(
+            "the webhook URL must use https://".into(),
+        ));
     }
     let client = Client::builder()
         .user_agent(concat!("clm-security-analyzer/", env!("CARGO_PKG_VERSION")))

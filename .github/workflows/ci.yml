@@ -63,7 +63,17 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --tag clm-security-analyzer:ci .
-      - name: Rules shipped in the image are valid
+      - name: Image starts unconfigured and protects its interface
+        env:
+          CLM_SA_ADMIN_TOKEN: ci-admin-token-not-a-secret
         run: |
-          docker run --rm --entrypoint /usr/local/bin/clm-sa clm-security-analyzer:ci \
-            --config /etc/clm-sa/config.toml validate
+          docker run --detach --name clm-sa --read-only --cap-drop ALL \
+            --env CLM_SA_ADMIN_TOKEN --tmpfs /var/lib/clm-sa:uid=65532,gid=65532 \
+            --publish 127.0.0.1:8080:8080 clm-security-analyzer:ci
+          trap 'docker logs clm-sa; docker rm --force clm-sa' EXIT
+          curl --silent --fail --retry 15 --retry-connrefused --retry-delay 1 \
+            http://127.0.0.1:8080/healthz
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            http://127.0.0.1:8080/api/status)" = 401
+          curl --silent --fail --header "Authorization: Bearer $CLM_SA_ADMIN_TOKEN" \
+            http://127.0.0.1:8080/api/status | grep --quiet '"state":"unconfigured"'

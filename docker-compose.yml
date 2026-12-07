@@ -1,6 +1,9 @@
-# Local run with a hardened runtime profile.
-#   echo -n '<api key>' > secrets/clm_api_key && chmod 600 secrets/clm_api_key
-#   docker compose up --build
+# Turnkey run with a hardened runtime profile:
+#   docker compose up -d --build
+#   docker compose exec clm-sa clm-sa admin-token     # token for the web interface
+#   open http://127.0.0.1:8080
+# Configuration, rules and secrets are then managed from the interface and kept in the
+# clm-sa-state volume.
 services:
   clm-sa:
     build: .
@@ -15,20 +18,14 @@ services:
     mem_limit: 512m
     cpus: 1.0
     environment:
-      CLM_API_KEY_FILE: /run/secrets/clm_api_key
       CLM_SA_LOG: info
-    secrets:
-      - clm_api_key
+      # Optional: provide the admin token instead of letting the engine generate one.
+      # CLM_SA_ADMIN_TOKEN_FILE: /run/secrets/clm_sa_admin_token
     volumes:
-      - ./config/config.toml:/etc/clm-sa/config.toml:ro
-      - ./rules:/etc/clm-sa/rules:ro
       - clm-sa-state:/var/lib/clm-sa
     ports:
+      # Localhost only: put a TLS reverse proxy in front for remote access.
       - "127.0.0.1:8080:8080"
-
-secrets:
-  clm_api_key:
-    file: ./secrets/clm_api_key
 
 volumes:
   clm-sa-state:

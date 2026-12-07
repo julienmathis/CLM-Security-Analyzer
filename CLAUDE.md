@@ -13,7 +13,12 @@ cargo test
 cargo deny check
 docker build -t clm-security-analyzer:dev .
 cargo run -- -c config/config.toml --log-format text validate
+# Local engine + web interface on http://127.0.0.1:18080 (data in ./data):
+CLM_SA_ADMIN_TOKEN=dev-admin-token-0000 cargo run -- --data-dir data --listen 127.0.0.1:18080 --log-format text run
 ```
+
+The web interface lives in `ui/` (plain JavaScript, embedded with `include_str!`, no build
+step); its API is `src/server/api.rs`.
 
 CLM API reference (`OpenAPI`): https://docs-api.centreon.com/api/centreon-log-management/
 

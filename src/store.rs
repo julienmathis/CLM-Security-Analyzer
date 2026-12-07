@@ -72,6 +72,24 @@ pub struct RuleState {
     pub last_end: i64,
 }
 
+/// What the store knows about a rule's past runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RuleActivity {
+    pub first_run: Option<i64>,
+    pub last_end: Option<i64>,
+    pub findings: i64,
+    pub last_finding_at: Option<i64>,
+}
+
+/// Findings of one severity on one UTC day.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DayCount {
+    /// Start of the day (Unix seconds).
+    pub day: i64,
+    pub severity: String,
+    pub count: i64,
+}
+
 /// One point of an aggregated series.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeriesPoint {
@@ -318,6 +336,90 @@ impl Store {
         .await
     }
 
+    /// Activity summary of every rule that has run: progress and findings.
+    pub async fn rule_activity(&self) -> Result<HashMap<String, RuleActivity>, StoreError> {
+        self.with(|c| {
+            let mut out: HashMap<String, RuleActivity> = HashMap::new();
+            let mut stmt = c.prepare("SELECT rule_id, first_run, last_end FROM rule_state")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, first_run, last_end) = row?;
+                let entry = out.entry(id).or_default();
+                entry.first_run = Some(first_run);
+                entry.last_end = Some(last_end);
+            }
+            let mut stmt = c.prepare(
+                "SELECT rule_id, COUNT(*), MAX(detected_at) FROM findings GROUP BY rule_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, count, last) = row?;
+                let entry = out.entry(id).or_default();
+                entry.findings = count;
+                entry.last_finding_at = Some(last);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Findings detected since `since`, most recent first, as stored (JSON), at most
+    /// `limit`.
+    pub async fn recent_findings(
+        &self,
+        limit: u32,
+        since: i64,
+    ) -> Result<Vec<serde_json::Value>, StoreError> {
+        self.with(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT payload FROM findings WHERE detected_at >= ?1
+                 ORDER BY detected_at DESC, fingerprint LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![since, limit], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for payload in rows {
+                // A payload that no longer parses is skipped rather than failing the list.
+                if let Ok(v) = serde_json::from_str(&payload?) {
+                    out.push(v);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Number of findings per UTC day and severity since `since`.
+    pub async fn finding_histogram(&self, since: i64) -> Result<Vec<DayCount>, StoreError> {
+        self.with(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT (detected_at / 86400) * 86400 AS day, severity, COUNT(*)
+                 FROM findings WHERE detected_at >= ?1
+                 GROUP BY day, severity ORDER BY day",
+            )?;
+            let rows = stmt.query_map([since], |r| {
+                Ok(DayCount {
+                    day: r.get(0)?,
+                    severity: r.get(1)?,
+                    count: r.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
     /// Deletes data older than `cutoff` (Unix seconds). Returns the number of rows removed.
     pub async fn purge(&self, cutoff: i64) -> Result<usize, StoreError> {
         self.with(move |c| {
@@ -403,6 +505,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.purge(10).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn dashboard_queries_summarise_findings() {
+        use crate::finding::{Finding, FindingDraft, FindingKind};
+        let rule: crate::rules::Rule = toml::from_str(
+            r#"
+            id = "r"
+            title = "t"
+            query = "q"
+            interval = "5m"
+            severity = "high"
+            [detection]
+            type = "threshold"
+            window = "5m"
+            threshold = 1
+            "#,
+        )
+        .unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let day = 1_700_006_400; // midnight UTC
+        for (i, at) in [day + 10, day + 20, day + 86_400 + 5]
+            .into_iter()
+            .enumerate()
+        {
+            let draft = FindingDraft {
+                kind: FindingKind::Threshold,
+                group: Some(format!("g{i}")),
+                window_start: at - 300,
+                window_end: at,
+                summary: String::new(),
+                observed: None,
+                expected: None,
+                score: None,
+            };
+            assert!(
+                store
+                    .record_finding(&Finding::new(&rule, draft, at))
+                    .await
+                    .unwrap()
+            );
+        }
+        store
+            .save_rule_state(
+                "r",
+                RuleState {
+                    rule_hash: "h".into(),
+                    first_run: day,
+                    last_end: day + 100,
+                },
+            )
+            .await
+            .unwrap();
+
+        let recent = store.recent_findings(2, day).await.unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0]["detected_at"], day + 86_400 + 5);
+
+        let histogram = store.finding_histogram(day).await.unwrap();
+        assert_eq!(
+            histogram
+                .iter()
+                .map(|d| (d.day, d.count))
+                .collect::<Vec<_>>(),
+            vec![(day, 2), (day + 86_400, 1)]
+        );
+
+        let activity = store.rule_activity().await.unwrap();
+        let r = &activity["r"];
+        assert_eq!(
+            (r.findings, r.last_finding_at, r.last_end),
+            (3, Some(day + 86_405), Some(day + 100))
+        );
     }
 
     #[test]

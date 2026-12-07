@@ -14,6 +14,9 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
     && cargo build --release --locked \
     && rm -rf src
 
+# Rules and the web interface are embedded in the binary at compile time.
+COPY rules ./rules
+COPY ui ./ui
 COPY src ./src
 RUN touch src/main.rs src/lib.rs \
     && cargo build --release --locked \
@@ -27,8 +30,11 @@ LABEL org.opencontainers.image.title="clm-security-analyzer" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=builder /out/ /
-COPY --chown=0:0 rules/ /etc/clm-sa/rules/
-COPY --chown=0:0 config/config.example.toml /etc/clm-sa/config.toml
+
+# Turnkey: configuration, rules and generated secrets live in the data volume and are
+# managed from the web interface. Mount a config file and set CLM_SA_CONFIG to manage
+# them as code instead.
+ENV CLM_SA_DATA_DIR=/var/lib/clm-sa
 
 USER 65532:65532
 VOLUME ["/var/lib/clm-sa"]

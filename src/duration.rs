@@ -46,7 +46,8 @@ pub fn parse(input: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(total))
 }
 
-/// Formats with the largest units first, e.g. `1h30m`; zero is `0s`.
+/// Formats with the largest units first, e.g. `1h30m`; zero is `0s`. Weeks are not
+/// used on output (`90d` reads better than `12w6d`).
 #[must_use]
 pub fn format(d: Duration) -> String {
     let mut secs = d.as_secs();
@@ -54,7 +55,7 @@ pub fn format(d: Duration) -> String {
         return "0s".into();
     }
     let mut out = String::new();
-    for (name, factor) in UNITS {
+    for (name, factor) in UNITS.into_iter().filter(|(name, _)| *name != "w") {
         if secs >= factor {
             out.push_str(&(secs / factor).to_string());
             out.push_str(name);
@@ -133,8 +134,9 @@ mod tests {
 
     #[test]
     fn format_roundtrips() {
-        for s in ["0s", "45s", "15m", "1h30m", "1d", "2w", "1w1d1h1m1s"] {
+        for s in ["0s", "45s", "15m", "1h30m", "1d", "28d", "90d", "8d1h1m1s"] {
             assert_eq!(format(parse(s).unwrap()), s);
         }
+        assert_eq!(format(parse("2w").unwrap()), "14d");
     }
 }

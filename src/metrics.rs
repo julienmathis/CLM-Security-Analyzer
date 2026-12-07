@@ -26,10 +26,20 @@ impl Metrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Renders all metrics in the Prometheus exposition format.
+    /// Current value of every counter, keyed by a short name (for the admin API).
     #[must_use]
-    pub fn render(&self) -> String {
-        let counters: [(&str, &str, &AtomicU64); 9] = [
+    pub fn snapshot(&self) -> std::collections::BTreeMap<&'static str, u64> {
+        self.counters()
+            .into_iter()
+            .map(|(name, _, value)| {
+                let short = name.trim_start_matches("clmsa_").trim_end_matches("_total");
+                (short, value.load(Ordering::Relaxed))
+            })
+            .collect()
+    }
+
+    fn counters(&self) -> [(&'static str, &'static str, &AtomicU64); 9] {
+        [
             (
                 "clmsa_api_requests_total",
                 "Requests sent to the CLM API",
@@ -75,9 +85,14 @@ impl Metrics {
                 "Document fetches that hit the configured cap",
                 &self.truncated_fetches,
             ),
-        ];
+        ]
+    }
+
+    /// Renders all metrics in the Prometheus exposition format.
+    #[must_use]
+    pub fn render(&self) -> String {
         let mut out = String::new();
-        for (name, help, value) in counters {
+        for (name, help, value) in self.counters() {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter");
             let _ = writeln!(out, "{name} {}", value.load(Ordering::Relaxed));
         }
@@ -103,5 +118,6 @@ mod tests {
         let text = m.render();
         assert!(text.contains("clmsa_api_requests_total 1"));
         assert!(text.contains("# TYPE clmsa_last_cycle_timestamp_seconds gauge"));
+        assert_eq!(m.snapshot().get("api_requests"), Some(&1));
     }
 }
