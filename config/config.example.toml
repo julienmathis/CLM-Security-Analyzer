@@ -1,0 +1,43 @@
+# CLM Security Analyzer configuration.
+#
+# Secrets never go in this file:
+#   - CLM API key: CLM_API_KEY_FILE (path to a mounted secret, preferred) or CLM_API_KEY.
+#   - Webhook URL: the environment variable named by `url_env`.
+# Durations accept s, m, h, d, w (e.g. "90s", "5m", "1h30m", "28d").
+
+[clm]
+# Region-specific API endpoint (see https://docs-api.centreon.com/api/centreon-log-management/).
+base_url = "https://api.euwest1.obs.mycentreon.com"
+# Organization identifier.
+org = "CHANGE-ME"
+timeout = "30s"
+max_concurrency = 4
+max_retries = 3
+
+[engine]
+rules_dir = "/etc/clm-sa/rules"
+tick = "30s"
+# Logs younger than this are not analysed yet, so late ingestion is not missed.
+ingestion_delay = "2m"
+# After a downtime, how far back missed windows are replayed.
+max_catchup = "24h"
+evidence_samples = 3
+evidence_max_chars = 512
+
+[storage]
+path = "/var/lib/clm-sa/state.db"
+retention = "90d"
+
+[server]
+enabled = true
+listen = "0.0.0.0:8080"
+
+[[sinks]]
+type = "stdout"
+min_severity = "info"
+
+# [[sinks]]
+# type = "webhook"
+# url_env = "CLM_SA_WEBHOOK_URL"
+# min_severity = "medium"
+# timeout = "10s"

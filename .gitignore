@@ -1,0 +1,7 @@
+/target
+/secrets/
+/config/config.toml
+*.db
+*.db-shm
+*.db-wal
+.env*

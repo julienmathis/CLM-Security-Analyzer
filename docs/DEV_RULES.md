@@ -1,0 +1,112 @@
+# Development rules: security and quality
+
+These rules are enforced by tooling where possible (lints, `cargo-deny`, CI). A change
+that breaks one does not pass review.
+
+## 1. Threat model in one paragraph
+
+The engine holds a CLM API key and reads logs that are **untrusted input**: anyone who can
+make a system log a line controls part of what we parse (user names, URLs, IPs, free
+text). Logs also contain personal data and occasionally secrets. Findings leave the
+engine (stdout, webhooks). So: protect the key, treat every log-derived value as hostile,
+copy as little log content as possible, and stay robust to malformed or huge responses.
+
+## 2. Secrets
+
+- Secrets never live in the configuration file, the image, the repository or a log line.
+  The API key comes from `CLM_API_KEY_FILE` (mounted secret, preferred) or `CLM_API_KEY`;
+  webhook URLs from the env var named in the config. `deny_unknown_fields` rejects a
+  stray `api_key =` in the config.
+- Hold secrets in `secrecy::SecretString`; mark HTTP header values `set_sensitive(true)`.
+  Never derive or implement `Debug`/`Display` in a way that prints them (tests assert it).
+- Error messages must not carry secrets: strip URLs that may embed tokens
+  (`reqwest::Error::without_url`).
+- Use a CLM token with the **least role** needed (User for read-only operation).
+- `gitleaks` runs as a pre-commit hook; never bypass it (`--no-verify`).
+
+## 3. Untrusted input (log content and API responses)
+
+- **Query injection**: a value taken from a log must only enter a query through
+  `clm::query::field_eq` / `quote` (phrase-quoted and escaped). Field names come from rule
+  files and are validated (`is_valid_field`). Never `format!` a raw value into a query.
+- **Bounded everything**: response bodies (64 MiB cap), pages (`max_hits` ≤ 1000, offset
+  cap), documents per run (`max_docs`), extracted values (256 chars), evidence (N samples,
+  truncated), findings per run, field path depth (16 segments — bounds the lookup search
+  on adversarial documents). New loops over external data need an explicit bound.
+- **No panics on data**: `unwrap`, `expect`, `panic!`, indexing/slicing are denied by
+  clippy outside tests. Use `get`, `?`, combinators. Arithmetic on timestamps uses
+  saturating/checked operations or validated ranges; release builds keep
+  `overflow-checks = true`.
+- Parse strictly: `serde(deny_unknown_fields)` on every config and rule type; validate
+  semantic constraints at load time, fail fast with a precise message.
+- Output encoding: findings are serialised with `serde_json` (control characters
+  escaped). Operational logs use structured `tracing` fields (`%`/`?`), never string
+  concatenation of log-derived values.
+
+## 4. Data minimisation
+
+- Evidence is reduced to a few known fields (`compact_document`) and truncated; never
+  attach whole documents.
+- Local state stores aggregates, not raw logs. `seen_values` does store values (users,
+  IPs): it is covered by `storage.retention` and lives on a volume with restricted
+  permissions.
+- Do not log document contents at `info` or above.
+
+## 5. Network and TLS
+
+- HTTPS only (`https_only`), rustls only (OpenSSL/native-tls are banned in `deny.toml`),
+  certificate validation always on — no `danger_accept_invalid_certs`, ever.
+- Plain HTTP is only possible through the explicit `allow_insecure_http` flag, meant for
+  local mocks in tests.
+- No redirects followed for API and webhook calls. Every request has a connect timeout
+  and a total timeout. Retries are bounded, exponential with jitter, honour `Retry-After`,
+  and never retry authentication errors.
+
+## 6. Container
+
+- Multi-stage build, distroless `nonroot` runtime: no shell, no package manager, UID
+  65532. Read-only root filesystem, all capabilities dropped, `no-new-privileges`, memory
+  and pids limits (see `docker-compose.yml`).
+- Base images pinned by digest in CI (Renovate/Dependabot bump them). `--locked` builds.
+- The health endpoint exposes no data beyond counters; bind it to localhost when published.
+
+## 7. Supply chain
+
+- `Cargo.lock` is committed; CI builds with `--locked`.
+- `cargo deny check` must pass: RustSec advisories (including *unmaintained*), license
+  allowlist, banned crates, crates.io only. An exception goes in `deny.toml` with a reason
+  and an expiry review.
+- Adding a dependency is a design decision: prefer the standard library or a few lines of
+  tested code over a crate for small needs (example: `src/duration.rs` replaced
+  `humantime`, flagged unmaintained). Mention new dependencies in the PR description.
+- GitHub Actions: third-party actions pinned to a full SHA, `permissions:` per job,
+  `persist-credentials: false`, no `${{ }}` inside `run:`.
+
+## 8. Code quality
+
+- Toolchain pinned in `rust-toolchain.toml`; edition 2024.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (with `pedantic`), and
+  `cargo test` must pass. `#[allow(...)]` needs a comment explaining why.
+- `unsafe` is forbidden (`unsafe_code = "forbid"`).
+- Errors: `thiserror` enums in library modules, `anyhow` with `.context()` only in
+  `main.rs`. Errors are either returned or logged with context — never silently dropped.
+  Best-effort steps (evidence, delivery) log at `warn`/`error` and increment a metric.
+- Public items have doc comments. Keep visibility minimal (`pub(super)`/`pub(crate)`).
+- Pure logic (statistics, window planning, parsing) stays free of I/O and is unit-tested
+  with known values; I/O paths are tested against a mocked API (`wiremock`).
+- Every new detector or rule type ships with tests for: fires, does not fire, not enough
+  data. Every shipped rule file is parsed and validated by the test suite.
+
+## 9. Detection content
+
+- Rules live in `rules/*.toml`, one theme per file, ids `domain.subject.behaviour`.
+- Tag MITRE ATT&CK techniques (`attack.t1110`) and tactics.
+- State the required fields in `description` when a rule depends on parsing (e.g.
+  `attributes.user.name`).
+- Respect source licenses when porting rules (see `docs/ARCHITECTURE.md`).
+
+## 10. Commits and reviews
+
+- Conventional commits. Never mention vulnerabilities in branch names, commit messages or
+  PR titles/bodies.
+- Do not weaken or remove security-related CI checks.

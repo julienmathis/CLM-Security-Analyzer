@@ -1,0 +1,7 @@
+target/
+.git/
+secrets/
+config/config.toml
+*.db
+*.db-*
+.env*

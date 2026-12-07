@@ -1,0 +1,165 @@
+# Architecture and plan
+
+## Goal
+
+Run continuously next to a Centreon Log Management (CLM) tenant, pull its logs through the
+public REST API at a regular interval, and surface security problems — including the ones
+nobody wrote a signature for — by combining:
+
+1. **Signatures**: known-bad patterns expressed as CLM queries (brute force, scanners...).
+2. **History**: per-entity baselines learned from the past (seasonal), first-seen values,
+   slow trends. A spike is only suspicious relative to *what is normal for this host at
+   this time of the week*.
+3. **Semantics** (phase 2+): log template mining and, optionally, a local LLM to triage
+   what is new.
+
+## CLM API surface used
+
+Reference: <https://docs-api.centreon.com/api/centreon-log-management/> (`OpenAPI` 3.1,
+retrieved 2026-12-06). Base URL per region, e.g. `https://api.euwest1.obs.mycentreon.com`.
+
+| Endpoint | Use |
+| --- | --- |
+| `POST /v1/orgs/{org}/logs/search` | Core. Quickwit query, `start`/`end` (Unix s), `max_hits` ≤ 1000, `start_offset`, optional `aggregation` (`count` or `custom` field, top 20 groups, `interval` in s, ≤ 50 000 points) returning time-series `curves`. |
+| `GET /v1/orgs/{org}/logs/fields/capabilities` | `clm-sa fields`: discover field names when writing rules. |
+| `GET /v1/orgs/{org}/alerts/events` | Roadmap: correlate with CLM's own alerts. |
+| `POST /v1/orgs/{org}/log-analysis/summary` | Roadmap: server-side LLM summary of a finding's logs (Editor role). |
+| `POST /v1/ingress/otlp/v1/logs` | Roadmap: write findings back into CLM as logs (Editor role). |
+
+Authentication: `X-Api-Key` header (M2M token created in *Administration > Token
+management*). The read endpoints need the **User** role only — give the engine a token with
+the least privilege.
+
+### Points to validate on a live tenant
+
+The spec leaves a few things open; the code handles them defensively and they should be
+confirmed against a real tenant before going further:
+
+- `hits` is typed as a bare object: the client accepts an array, `{ "hits": [...] }`, or a
+  map of documents (`SearchResponse::documents`).
+- Unit of `curves[].times` (s or ms?): normalised by magnitude (`normalize_epoch_secs`).
+- Which curve attribute carries the group value: `Curve::group_label` tries the field name,
+  then any scalar attribute.
+- Whether empty buckets are returned as zeros: series are zero-filled locally anyway.
+- Nested vs flattened attribute keys in documents (`host.name` vs `host: {name}`): `lookup`
+  accepts both.
+- Rate limits are not documented: concurrency is capped (`max_concurrency`) and 429 honour
+  `Retry-After`.
+
+## Components
+
+```mermaid
+flowchart LR
+    subgraph container[clm-sa container]
+        S[Scheduler<br/>engine.rs] -->|due rule + window| D[Detectors<br/>detect/*]
+        D -->|search / aggregate| C[CLM client<br/>clm/*]
+        D <-->|series, seen values| ST[(SQLite state<br/>store.rs)]
+        D -->|findings| SUP[Suppression + dedup]
+        SUP --> ST
+        SUP --> K[Sinks<br/>stdout JSONL / webhook]
+        H[/healthz /readyz /metrics/]
+    end
+    C -->|HTTPS + X-Api-Key| API[(CLM REST API)]
+    R[rules/*.toml] --> S
+```
+
+| Module | Responsibility |
+| --- | --- |
+| `config` | TOML configuration, validation, secret resolution (env / secret file only). |
+| `rules` | Rule model ("detection as code"), strict parsing (`deny_unknown_fields`), validation, semantic hash. |
+| `clm` | HTTP client (rustls, timeouts, bounded retries with jitter, response size cap, concurrency cap), request/response model, safe query building. |
+| `engine` | Scheduling, window planning, checkpointing, suppression, delivery, purge. |
+| `detect` | The four detectors + evidence collection. |
+| `stats` | Pure statistics: median/MAD baseline, seasonal sampling, linear regression. |
+| `store` | SQLite (WAL) state: checkpoints, series, seen values, findings. |
+| `sink` | Finding delivery. stdout carries findings only; operational logs go to stderr. |
+| `server` | Health, readiness, Prometheus metrics. |
+
+## Processing model
+
+**Windows.** Each rule runs every `interval`. Its window is `[last_end, end)` where `end`
+is `now - ingestion_delay` rounded down to the interval: late-ingested logs are not missed
+and windows never overlap. The checkpoint (`last_end`) only moves after a successful
+evaluation, so failures are replayed, bounded by `max_catchup`.
+
+**Push work to the server.** Counting and bucketing are done by CLM aggregations
+(`max_hits = 0`): a 28-day, 5-minute baseline for 20 hosts is a single request. Documents
+are only downloaded to inspect values (`new_value`) or as evidence (a few lines, truncated).
+
+**Bootstrap from the past.** On its first run an anomaly rule pulls its whole `lookback`
+in one aggregation, so it is useful on day one instead of after weeks of learning.
+
+**Detectors.**
+
+| Type | Question answered | How |
+| --- | --- | --- |
+| `threshold` | Is this obviously too much? | Count over a sliding window ≥ threshold. |
+| `anomaly` | Is this unusual *for this entity at this time*? | Robust z-score `(x - median) / max(1.4826·MAD, √median)` against the same slot of previous days/weeks (± 1 bucket); falls back to the last 24 h when history is short. `direction = down` catches sources going silent (log tampering). |
+| `new_value` | Have we ever seen this before? | Values of a field (per group) stored in `seen_values`; silent during `learning_period`, then each first occurrence is a finding. |
+| `trend` | Is a problem building up? | Least-squares fit over complete daily counts; fires on relative growth ≥ `min_daily_growth` with R² ≥ `min_r2`. |
+
+**Findings** carry a stable fingerprint (`sha256(rule, group, window)`): recording them
+before delivery makes delivery idempotent across restarts (at-least-once). Per rule and
+group, `suppress_for` prevents alert storms. Rule definitions are hashed: changing a rule's
+query, grouping or detection resets its history, so baselines never mix two meanings.
+
+## Deployment
+
+Single static-ish binary (`clm-sa`) in a distroless, non-root image; state on a volume
+(`/var/lib/clm-sa`); configuration and rules mounted read-only; API key as a mounted
+secret (`CLM_API_KEY_FILE`). Runtime hardening in `docker-compose.yml`: read-only root FS,
+all capabilities dropped, `no-new-privileges`, memory/pids limits. The health check is the
+binary itself (`clm-sa healthcheck`), as the image has no shell.
+
+One instance per CLM organization. SQLite is deliberate for v1: zero-ops, transactional,
+easily large enough (series are aggregated, not raw logs). A shared store (Postgres or
+TimescaleDB) becomes relevant for multi-instance / multi-tenant operation.
+
+## Roadmap
+
+### Phase 1 — foundations (this draft)
+
+- [x] API client, rule engine, four detectors, SQLite state, stdout/webhook sinks.
+- [x] Health/metrics endpoint, hardened container, CI with supply-chain checks.
+- [ ] Validate the open points above against a live tenant; adjust queries in `rules/` to
+      the fields actually collected (`clm-sa fields`).
+- [ ] Rule tests: replay fixtures (recorded API responses) per shipped rule.
+
+### Phase 2 — coverage and context
+
+- **Sigma import**: translate SigmaHQ rules (Linux, web, cloud) into our rule format —
+  Sigma's Lucene-like conditions map well onto Quickwit syntax; field names are mapped
+  through a configurable table (Sigma taxonomy → OTel attributes).
+- **Entity risk scoring**: accumulate findings per host / user / IP with time decay; one
+  "entity is getting risky" finding instead of ten weak signals (UEBA-style).
+- **Threat-intel enrichment**: match extracted IPs/domains against feeds (abuse.ch,
+  Spamhaus DROP, Tor exit list, MISP), cached locally.
+- **Write-back to CLM**: findings as OTLP logs (`service_name = clm-security-analyzer`) so
+  CLM dashboards and alert rules can use them.
+- Sink outbox with retries; ATT&CK coverage report from rule tags.
+
+### Phase 3 — semantics
+
+- **Log template mining (Drain)** on sampled documents: millions of lines collapse into a
+  few thousand templates; *new* and *rare* templates become signals of their own.
+- **Local LLM, off the hot path**: classify each *new template* once (security relevance,
+  ATT&CK mapping) and cache the verdict — cost scales with novelty, not volume; triage
+  findings (summary, likely explanation). Small open models through Ollama / llama.cpp
+  (3–8B general models, or a security-tuned one such as Foundation-sec-8B), keeping logs
+  in-house. CLM's own `log-analysis/summary` endpoint is an alternative.
+- LLM output is advisory metadata on findings; it never suppresses or creates a finding
+  on its own.
+
+## Knowledge sources
+
+| Source | Use | License note |
+| --- | --- | --- |
+| [SigmaHQ](https://github.com/SigmaHQ/sigma) | Generic detection rules, log-source taxonomy | DRL 1.1 (attribution) |
+| [MITRE ATT&CK](https://attack.mitre.org/) | Tagging, coverage | Free with attribution |
+| [OWASP CRS](https://coreruleset.org/) | Web attack patterns for access logs | Apache-2.0 |
+| [CrowdSec hub](https://hub.crowdsec.net/) | Brute-force / scan scenarios and parsers | MIT |
+| [Splunk security_content](https://github.com/splunk/security_content) | Detection ideas and analytics | Apache-2.0 |
+| Elastic detection-rules, Wazuh, fail2ban | Inspiration only | Elastic License / GPL: do not copy |
+| abuse.ch, Spamhaus DROP, Tor exit list, MISP feeds | IOC enrichment | Per-feed terms |
+| [OTel semantic conventions](https://opentelemetry.io/docs/specs/semconv/) | Field naming | Apache-2.0 |
+| [Loghub](https://github.com/logpai/loghub) | Datasets to test template mining | Research use |

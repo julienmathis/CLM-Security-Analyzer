@@ -1,0 +1,70 @@
+[package]
+name = "clm-security-analyzer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+description = "Periodic security analysis of Centreon Log Management (CLM) logs: detections, baselines and trends"
+publish = false
+
+[[bin]]
+name = "clm-sa"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+fastrand = "2.5.0"
+hex = "0.4.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "http2", "query"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+secrecy = "0.10.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.156"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "test-util"] }
+wiremock = "0.6.5"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Robustness: no implicit panics in production code (see docs/DEV_RULES.md).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+# Findings go to stdout through the sink layer only; operational logs go to stderr.
+print_stdout = "deny"
+print_stderr = "deny"
+# Pedantic lints that only add noise here.
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+# Durations are expressed in seconds throughout, like the CLM API.
+duration_suboptimal_units = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+overflow-checks = true

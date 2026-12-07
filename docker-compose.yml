@@ -1,0 +1,34 @@
+# Local run with a hardened runtime profile.
+#   echo -n '<api key>' > secrets/clm_api_key && chmod 600 secrets/clm_api_key
+#   docker compose up --build
+services:
+  clm-sa:
+    build: .
+    image: clm-security-analyzer:dev
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      CLM_API_KEY_FILE: /run/secrets/clm_api_key
+      CLM_SA_LOG: info
+    secrets:
+      - clm_api_key
+    volumes:
+      - ./config/config.toml:/etc/clm-sa/config.toml:ro
+      - ./rules:/etc/clm-sa/rules:ro
+      - clm-sa-state:/var/lib/clm-sa
+    ports:
+      - "127.0.0.1:8080:8080"
+
+secrets:
+  clm_api_key:
+    file: ./secrets/clm_api_key
+
+volumes:
+  clm-sa-state:
