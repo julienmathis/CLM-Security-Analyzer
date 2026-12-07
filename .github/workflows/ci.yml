@@ -71,7 +71,7 @@ jobs:
             --env CLM_SA_ADMIN_TOKEN --tmpfs /var/lib/clm-sa:uid=65532,gid=65532 \
             --publish 127.0.0.1:8080:8080 clm-security-analyzer:ci
           trap 'docker logs clm-sa; docker rm --force clm-sa' EXIT
-          curl --silent --fail --retry 15 --retry-connrefused --retry-delay 1 \
+          curl --silent --fail --retry 15 --retry-all-errors --retry-delay 1 \
             http://127.0.0.1:8080/healthz
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
             http://127.0.0.1:8080/api/status)" = 401
