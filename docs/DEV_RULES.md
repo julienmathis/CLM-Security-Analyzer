@@ -79,7 +79,26 @@ copy as little log content as possible, and stay robust to malformed or huge res
   CSSOM (`el.style`), never the `style` attribute.
 - The bearer token stays in `sessionStorage`; no cookies (no CSRF surface).
 
-## 7. Container
+## 7. AI integration
+
+- The model is advisory: its output is metadata on an existing finding. Never let it
+  create, suppress, change or route a finding, and never give it tools.
+- Everything sent to a model is attacker-influenced: build prompts with
+  `ai::triage::user_message` (JSON envelope with `<` and `>` escaped), keep the system
+  prompt as the only instructions, and send only the finding fields listed there.
+- Always request structured output, then validate in code (`parse_answer`): enums,
+  clamped numbers, bounded strings and lists. Render the result as text only.
+- Every call goes through the hourly budget (`Triager::take_budget`); new loops or
+  automatic triggers need a bound too.
+- Provider keys follow section 2: `SecretString`, sensitive headers, one key file per
+  provider, write-only in the API, never in errors (`without_url`, no echo of request
+  bodies).
+- No provider SDK crates: requests are plain `reqwest` calls, tested against recorded
+  replies and a `wiremock` server. Changing a request shape means checking the
+  provider's current API reference.
+- An AI failure must never stop detection: report it in the status and the metrics.
+
+## 8. Container
 
 - Multi-stage build, distroless `nonroot` runtime: no shell, no package manager, UID
   65532. Read-only root filesystem, all capabilities dropped, `no-new-privileges`, memory
@@ -87,7 +106,7 @@ copy as little log content as possible, and stay robust to malformed or huge res
 - Base images pinned by digest in CI (Renovate/Dependabot bump them). `--locked` builds.
 - The health endpoint exposes no data beyond counters; bind it to localhost when published.
 
-## 8. Supply chain
+## 9. Supply chain
 
 - `Cargo.lock` is committed; CI builds with `--locked`.
 - `cargo deny check` must pass: RustSec advisories (including *unmaintained*), license
@@ -99,7 +118,7 @@ copy as little log content as possible, and stay robust to malformed or huge res
 - GitHub Actions: third-party actions pinned to a full SHA, `permissions:` per job,
   `persist-credentials: false`, no `${{ }}` inside `run:`.
 
-## 9. Code quality
+## 10. Code quality
 
 - Toolchain pinned in `rust-toolchain.toml`; edition 2024.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (with `pedantic`), and
@@ -114,7 +133,7 @@ copy as little log content as possible, and stay robust to malformed or huge res
 - Every new detector or rule type ships with tests for: fires, does not fire, not enough
   data. Every shipped rule file is parsed and validated by the test suite.
 
-## 10. Detection content
+## 11. Detection content
 
 - Rules live in `rules/*.toml`, one theme per file, ids `domain.subject.behaviour`.
 - Tag MITRE ATT&CK techniques (`attack.t1110`) and tactics.
@@ -122,7 +141,7 @@ copy as little log content as possible, and stay robust to malformed or huge res
   `attributes.user.name`).
 - Respect source licenses when porting rules (see `docs/ARCHITECTURE.md`).
 
-## 11. Commits and reviews
+## 12. Commits and reviews
 
 - Conventional commits. Never mention vulnerabilities in branch names, commit messages or
   PR titles/bodies.

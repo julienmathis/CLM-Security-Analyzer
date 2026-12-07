@@ -1,0 +1,40 @@
+# Architecture decision records
+
+Each significant design decision is recorded here, one file per decision, in the format
+of [`0001`](0001-record-architecture-decisions.md). A decision is never edited once
+accepted: a later record supersedes it and both link to each other.
+
+| ADR | Title | Status |
+| --- | --- | --- |
+| [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
+| [0002](0002-pull-logs-through-the-clm-api.md) | Pull logs through the CLM REST API from a Rust engine | Accepted |
+| [0003](0003-detection-as-code-with-four-detectors.md) | Detection as code with four statistical detectors | Accepted |
+| [0004](0004-local-sqlite-state.md) | Keep engine state in a local SQLite database | Accepted |
+| [0005](0005-embedded-web-interface.md) | Embedded web interface protected by an admin token | Accepted |
+| [0006](0006-advisory-llm-triage-with-hosted-providers.md) | Advisory LLM triage with hosted providers | Accepted |
+| [0007](0007-rule-queries-follow-the-clm-index.md) | Rule queries follow the CLM index, not generic Lucene | Accepted |
+
+New record: copy the template below to `NNNN-short-title.md`, add it to the table.
+
+```markdown
+# NNNN. Title
+
+- Status: Proposed | Accepted | Superseded by NNNN
+- Date: YYYY-MM-DD
+
+## Context
+
+What forces the decision: needs, constraints, facts.
+
+## Decision
+
+What we do.
+
+## Consequences
+
+What becomes easier, harder, or must now be watched.
+
+## Alternatives considered
+
+Options rejected, and why.
+```

@@ -18,7 +18,12 @@ CLM_SA_ADMIN_TOKEN=dev-admin-token-0000 cargo run -- --data-dir data --listen 12
 ```
 
 The web interface lives in `ui/` (plain JavaScript, embedded with `include_str!`, no build
-step); its API is `src/server/api.rs`.
+step); its API is `src/server/api.rs`. Optional AI triage (Anthropic, OpenAI, Mistral) is in
+`src/ai/` (`docs/AI.md`).
+
+Documentation: `docs/SPEC.md` (requirements), `docs/ARCHITECTURE.md`, `docs/adr/` (one
+record per decision: add one with any architectural change), `HANDOFF.md` (current state
+and next steps: keep it up to date).
 
 CLM API reference (`OpenAPI`): https://docs-api.centreon.com/api/centreon-log-management/
 

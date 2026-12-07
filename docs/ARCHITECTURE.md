@@ -1,5 +1,8 @@
 # Architecture and plan
 
+Functional requirements: [SPEC.md](SPEC.md). Decisions and their rationale:
+[adr/](adr/README.md).
+
 ## Goal
 
 Run continuously next to a Centreon Log Management (CLM) tenant, pull its logs through the
@@ -30,21 +33,24 @@ Authentication: `X-Api-Key` header (M2M token created in *Administration > Token
 management*). The read endpoints need the **User** role only — give the engine a token with
 the least privilege.
 
-### Points to validate on a live tenant
+### Behaviour checked on a live tenant (2026-12-07)
 
-The spec leaves a few things open; the code handles them defensively and they should be
-confirmed against a real tenant before going further:
+The spec leaves a few things open; the code handles them defensively. A run against a live
+tenant settled most of them ([ADR 0007](adr/0007-rule-queries-follow-the-clm-index.md)):
 
-- `hits` is typed as a bare object: the client accepts an array, `{ "hits": [...] }`, or a
-  map of documents (`SearchResponse::documents`).
-- Unit of `curves[].times` (s or ms?): normalised by magnitude (`normalize_epoch_secs`).
-- Which curve attribute carries the group value: `Curve::group_label` tries the field name,
-  then any scalar attribute.
-- Whether empty buckets are returned as zeros: series are zero-filled locally anyway.
-- Nested vs flattened attribute keys in documents (`host.name` vs `host: {name}`): `lookup`
-  accepts both.
-- Rate limits are not documented: concurrency is capped (`max_concurrency`) and 429 honour
-  `Retry-After`.
+- `hits` is a JSON array of documents; the client also accepts `{ "hits": [...] }` or a
+  map (`SearchResponse::documents`).
+- `curves[].times` are in **milliseconds** (normalised by `normalize_epoch_secs`).
+- `curves[].attributes` is a list of `[field, value]` pairs (`[]` without a group), parsed
+  into a map; `Curve::group_label` reads the grouping field from it.
+- `body.message` is a text field **without positions**: a quoted phrase of several words is
+  rejected (HTTP 400). Shipped rules combine single words with `AND`. Keyword fields
+  (`resource_attributes.host.name`, `service_name`) accept quoted values with spaces.
+- Documents use nested OTel objects with dotted keys inside (`resource_attributes:
+  {"host.name": ...}`); `lookup` accepts both forms.
+- Still open: whether empty buckets are returned as zeros (series are zero-filled locally
+  anyway), and rate limits (undocumented: concurrency is capped and 429 honours
+  `Retry-After`).
 
 ## Components
 
@@ -60,9 +66,13 @@ flowchart LR
         H[/healthz /readyz /metrics/]
         UI[Web interface + /api<br/>server/*] -->|edit files, reload| SV[Supervisor<br/>runtime.rs]
         SV -->|build / restart| S
+        SUP -->|new findings| Q[AI triage worker<br/>ai/*]
+        UI -->|analyse now| Q
+        Q <-->|triage| ST
     end
     U((Admin)) -->|bearer token| UI
     C -->|HTTPS + X-Api-Key| API[(CLM REST API)]
+    Q -->|HTTPS, optional| LLM[(Anthropic / OpenAI / Mistral)]
     R[rules/*.toml] --> S
 ```
 
@@ -80,6 +90,7 @@ flowchart LR
 | `runtime` | Supervisor: builds the engine from the files on disk, restarts it when the interface changes them; `unconfigured` / `error` / `running` states. |
 | `rulebook` | Rule files edited from the interface: validation of the whole set, atomic rewrites, seeding of the shipped rules. |
 | `fsutil` | Atomic writes with restrictive modes, CSPRNG tokens, constant-time comparison. |
+| `ai` | Optional advisory triage of findings by a hosted LLM: provider clients (Anthropic, `OpenAI`, Mistral), prompt and answer validation, hourly budget, queue worker. See [AI.md](AI.md). |
 
 ## Processing model
 
@@ -132,6 +143,16 @@ setup — CLM connection with a connection test, analysis and delivery settings,
 - No TLS in the binary: published on localhost by default; use a TLS reverse proxy (and
   network restrictions) for remote access.
 
+## AI triage
+
+Optional, off the detection path ([ADR 0006](adr/0006-advisory-llm-triage-with-hosted-providers.md),
+[AI.md](AI.md)). After a finding is recorded and delivered, the engine offers it to a
+bounded queue (findings at or above `ai.min_severity`); a single worker sends it to the
+configured provider and stores the validated answer in the `triage` table. The interface
+can also triage any finding on demand. Calls share an hourly budget. The model's answer is
+advisory metadata: it is never used to create, suppress or deliver findings. An unusable
+AI configuration is reported in `/api/status` and leaves detection running.
+
 ## Deployment
 
 Single static-ish binary (`clm-sa`) in a distroless, non-root image. Turnkey mode: one
@@ -152,8 +173,9 @@ TimescaleDB) becomes relevant for multi-instance / multi-tenant operation.
 - [x] API client, rule engine, four detectors, SQLite state, stdout/webhook sinks.
 - [x] Health/metrics endpoint, hardened container, CI with supply-chain checks.
 - [x] Turnkey web interface: setup, rules with live preview, findings.
-- [ ] Validate the open points above against a live tenant; adjust queries in `rules/` to
-      the fields actually collected (`clm-sa fields`).
+- [x] Validate the open points above against a live tenant; adjust the shipped queries
+      (2026-12-07, [ADR 0007](adr/0007-rule-queries-follow-the-clm-index.md)).
+- [x] Advisory AI triage with Claude, ChatGPT or Mistral ([ADR 0006](adr/0006-advisory-llm-triage-with-hosted-providers.md)).
 - [ ] Rule tests: replay fixtures (recorded API responses) per shipped rule.
 
 ### Phase 2 — coverage and context
@@ -173,19 +195,18 @@ TimescaleDB) becomes relevant for multi-instance / multi-tenant operation.
 
 - **Log template mining (Drain)** on sampled documents: millions of lines collapse into a
   few thousand templates; *new* and *rare* templates become signals of their own.
-- **Local LLM, off the hot path**: classify each *new template* once (security relevance,
-  ATT&CK mapping) and cache the verdict — cost scales with novelty, not volume; triage
-  findings (summary, likely explanation). The engine talks to an OpenAI-compatible
-  endpoint (Ollama, llama.cpp server, vLLM) run as a sidecar container, so the model is
-  swappable and the engine image stays small. Candidates: Qwen3 8B/14B or gpt-oss-20b
-  (Apache-2.0, good JSON output) as default; Qwen3 4B / Gemma 3 4B on CPU only; a
-  security-tuned model such as Foundation-sec-8B for triage. CLM's own
-  `log-analysis/summary` endpoint is a zero-infrastructure alternative; a hosted model is
-  an option only where logs may leave the premises.
-- Log content in prompts is attacker controlled (prompt injection): strict JSON output
-  validated against a schema, no tool use, bounded input.
-- LLM output is advisory metadata on findings; it never suppresses or creates a finding
-  on its own.
+- **AI triage of findings** with hosted models (Claude, ChatGPT, Mistral): done, see
+  [AI.md](AI.md). Advisory only; structured output validated against a schema; no tools.
+- **Local LLM**: an `openai_compatible` provider (Chat Completions on a private network)
+  to run the triage on a sidecar (Ollama, llama.cpp server, vLLM) so that logs stay on
+  premises. Candidates: Qwen3 8B/14B or gpt-oss-20b (Apache-2.0, good JSON output) as
+  default; Qwen3 4B / Gemma 3 4B on CPU only; a security-tuned model such as
+  Foundation-sec-8B.
+- **Template classification**: classify each *new log template* once (security
+  relevance, ATT&CK mapping) with the same module and cache the verdict — cost scales
+  with novelty, not volume.
+- Forward triages to the sinks; CLM's own `log-analysis/summary` endpoint as a
+  zero-infrastructure alternative (needs the Editor role).
 
 ## Knowledge sources
 
