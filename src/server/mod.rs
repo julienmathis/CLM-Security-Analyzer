@@ -86,6 +86,11 @@ fn router(shared: Arc<Shared>, admin_token: Option<SecretString>) -> Router {
             )
             .route("/api/fields", get(api::fields))
             .route("/api/findings", get(api::findings))
+            .route(
+                "/api/findings/{fingerprint}/triage",
+                post(api::triage_finding),
+            )
+            .route("/api/ai/models", post(api::ai_models))
             .route_layer(middleware::from_fn_with_state(
                 state.clone(),
                 auth::require_token,

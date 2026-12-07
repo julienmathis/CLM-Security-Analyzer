@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
+use crate::ai::TriageQueue;
 use crate::clm::ClmClient;
 use crate::config::{EngineConfig, StorageConfig};
 use crate::detect::{self, Context, DetectError, RunInfo, Window};
@@ -47,6 +48,8 @@ pub struct Engine {
     storage: StorageConfig,
     sinks: SinkSet,
     metrics: Arc<Metrics>,
+    /// Automatic AI triage of new findings, when enabled.
+    triage: Option<TriageQueue>,
 }
 
 impl Engine {
@@ -72,7 +75,15 @@ impl Engine {
             storage,
             sinks,
             metrics,
+            triage: None,
         }
+    }
+
+    /// Queues every new finding for AI triage (subject to the queue's own filter).
+    #[must_use]
+    pub fn with_triage(mut self, queue: TriageQueue) -> Self {
+        self.triage = Some(queue);
+        self
     }
 
     /// Number of enabled rules.
@@ -250,6 +261,9 @@ impl Engine {
             }
             self.sinks.emit(&finding).await;
             Metrics::inc(&self.metrics.findings_emitted);
+            if let Some(queue) = &self.triage {
+                queue.offer(&finding);
+            }
             emitted += 1;
         }
         Ok(emitted)

@@ -22,6 +22,10 @@ pub const DEFAULT_BASE_URL: &str = "https://api.euwest1.obs.mycentreon.com";
 pub const API_KEY_ENV: &str = "CLM_API_KEY";
 /// Environment variable naming a file that holds the CLM API key (e.g. a Docker secret).
 pub const API_KEY_FILE_ENV: &str = "CLM_API_KEY_FILE";
+/// Environment variable holding the AI provider API key.
+pub const AI_KEY_ENV: &str = "CLM_SA_AI_API_KEY";
+/// Environment variable naming a file that holds the AI provider API key.
+pub const AI_KEY_FILE_ENV: &str = "CLM_SA_AI_API_KEY_FILE";
 
 /// Errors raised while loading or validating the configuration.
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +48,10 @@ pub enum ConfigError {
     Invalid(String),
     #[error("CLM API key not found: set {API_KEY_ENV}, {API_KEY_FILE_ENV} or clm.api_key_file")]
     MissingApiKey,
+    #[error(
+        "AI provider API key not found: set {AI_KEY_ENV}, {AI_KEY_FILE_ENV} or ai.api_key_file"
+    )]
+    MissingAiKey,
 }
 
 /// Root of the configuration file.
@@ -59,6 +67,9 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default = "default_sinks")]
     pub sinks: Vec<SinkConfig>,
+    /// AI-assisted triage of findings. Absent means disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiConfig>,
 }
 
 /// Connection to the CLM REST API.
@@ -157,6 +168,229 @@ pub enum SinkConfig {
     },
 }
 
+/// Large language model provider used to triage findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiProvider {
+    /// Anthropic Claude (Messages API).
+    Anthropic,
+    /// `OpenAI` (Responses API).
+    Openai,
+    /// Mistral AI (Chat Completions API).
+    Mistral,
+}
+
+impl AiProvider {
+    /// Every provider, in display order.
+    pub const ALL: [Self; 3] = [Self::Anthropic, Self::Openai, Self::Mistral];
+
+    /// Identifier used in configuration files and file names.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::Mistral => "mistral",
+        }
+    }
+
+    /// Public API endpoint of the provider.
+    #[must_use]
+    pub const fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::Openai => "https://api.openai.com",
+            Self::Mistral => "https://api.mistral.ai",
+        }
+    }
+
+    /// Suggested model when none is chosen yet (`OpenAI` has none: pick one from the
+    /// list the provider returns).
+    #[must_use]
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Self::Anthropic => "claude-opus-5-5",
+            Self::Openai => "",
+            Self::Mistral => "mistral-medium-latest",
+        }
+    }
+}
+
+/// How much reasoning the model spends. `Default` sends nothing and lets the provider
+/// decide, which is the only value models without a reasoning control accept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiEffort {
+    #[default]
+    Default,
+    Low,
+    Medium,
+    High,
+}
+
+impl AiEffort {
+    /// Wire value, `None` for [`AiEffort::Default`].
+    #[must_use]
+    pub const fn as_param(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+        }
+    }
+}
+
+/// AI-assisted triage of findings. The model only adds an advisory assessment to a
+/// finding: it never creates, changes or suppresses one.
+#[allow(clippy::struct_excessive_bools)] // independent switches of a configuration file
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub provider: AiProvider,
+    /// Model identifier, as listed by the provider.
+    pub model: String,
+    #[serde(default)]
+    pub effort: AiEffort,
+    /// Overrides the provider endpoint (proxy, regional or compatible gateway).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// File holding the provider API key. `CLM_SA_AI_API_KEY_FILE` takes precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<PathBuf>,
+    /// Triage new findings automatically (otherwise only on demand, from the interface).
+    #[serde(default = "default_true")]
+    pub auto_triage: bool,
+    /// Findings below this severity are not triaged automatically.
+    #[serde(default = "default_ai_min_severity")]
+    pub min_severity: Severity,
+    /// Sends the sample log lines along with the finding. Without them the model only
+    /// sees the rule, the counts and the group.
+    #[serde(default = "default_true")]
+    pub include_evidence: bool,
+    /// Budget: provider calls allowed per rolling hour (automatic and manual).
+    #[serde(default = "default_ai_max_per_hour")]
+    pub max_per_hour: u32,
+    #[serde(with = "crate::duration::as_str", default = "default_ai_timeout")]
+    pub timeout: Duration,
+    /// Upper bound on the tokens the model may generate, reasoning included.
+    #[serde(default = "default_ai_max_output_tokens")]
+    pub max_output_tokens: u32,
+    /// Allows a plain `http://` endpoint. Only meant for local mocks in tests.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_insecure_http: bool,
+}
+
+/// Where the AI provider key comes from, in resolution order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiKeySource {
+    EnvFile,
+    ConfigFile,
+    Env,
+    None,
+}
+
+impl AiConfig {
+    /// Settings proposed when the AI section is first enabled.
+    #[must_use]
+    pub fn template(provider: AiProvider) -> Self {
+        Self {
+            enabled: false,
+            provider,
+            model: provider.default_model().to_owned(),
+            effort: AiEffort::Default,
+            base_url: None,
+            api_key_file: None,
+            auto_triage: true,
+            min_severity: default_ai_min_severity(),
+            include_evidence: true,
+            max_per_hour: default_ai_max_per_hour(),
+            timeout: default_ai_timeout(),
+            max_output_tokens: default_ai_max_output_tokens(),
+            allow_insecure_http: false,
+        }
+    }
+
+    /// Endpoint actually used.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        self.base_url
+            .as_deref()
+            .unwrap_or_else(|| self.provider.default_base_url())
+    }
+
+    /// Reports which source would provide the key, without reading it.
+    #[must_use]
+    pub fn api_key_source(&self) -> AiKeySource {
+        if std::env::var_os(AI_KEY_FILE_ENV).is_some() {
+            AiKeySource::EnvFile
+        } else if self.api_key_file.as_ref().is_some_and(|p| p.is_file()) {
+            AiKeySource::ConfigFile
+        } else if std::env::var_os(AI_KEY_ENV).is_some() {
+            AiKeySource::Env
+        } else {
+            AiKeySource::None
+        }
+    }
+
+    /// Resolves the key from `CLM_SA_AI_API_KEY_FILE`, then `ai.api_key_file`, then
+    /// `CLM_SA_AI_API_KEY`.
+    pub fn resolve_api_key(&self) -> Result<SecretString, ConfigError> {
+        let file = std::env::var_os(AI_KEY_FILE_ENV)
+            .map(PathBuf::from)
+            .or_else(|| self.api_key_file.clone());
+        let raw = match file {
+            Some(path) => read_bounded(&path)?,
+            None => std::env::var(AI_KEY_ENV).map_err(|_| ConfigError::MissingAiKey)?,
+        };
+        let key = raw.trim();
+        if key.is_empty() {
+            return Err(ConfigError::MissingAiKey);
+        }
+        Ok(SecretString::from(key.to_owned()))
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |msg: &str| Err(ConfigError::Invalid(format!("ai: {msg}")));
+        if self.enabled && self.model.is_empty() {
+            return invalid("choose a model");
+        }
+        if !is_valid_model(&self.model) {
+            return invalid("model must be at most 128 characters among [A-Za-z0-9._:/@-]");
+        }
+        if let Some(url) = &self.base_url {
+            let ok = url.starts_with("https://")
+                || (self.allow_insecure_http && url.starts_with("http://"));
+            if !ok {
+                return invalid("base_url must use https://");
+            }
+        }
+        if !(1..=1000).contains(&self.max_per_hour) {
+            return invalid("max_per_hour must be between 1 and 1000");
+        }
+        if !(256..=64_000).contains(&self.max_output_tokens) {
+            return invalid("max_output_tokens must be between 256 and 64000");
+        }
+        if self.timeout < Duration::from_secs(5) || self.timeout > Duration::from_secs(600) {
+            return invalid("timeout must be between 5s and 10m");
+        }
+        Ok(())
+    }
+}
+
+/// Model identifiers are copied into request bodies and shown in the interface: keep
+/// them to a conservative character set.
+#[must_use]
+pub fn is_valid_model(model: &str) -> bool {
+    model.len() <= 128
+        && model.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+        })
+}
+
 impl Config {
     /// Reads, parses and validates the configuration file.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
@@ -193,6 +427,7 @@ impl Config {
             },
             server: ServerConfig::default(),
             sinks: default_sinks(),
+            ai: None,
         }
     }
 
@@ -241,6 +476,9 @@ impl Config {
             {
                 return invalid("a webhook sink needs exactly one of url_env and url_file".into());
             }
+        }
+        if let Some(ai) = &self.ai {
+            ai.validate()?;
         }
         Ok(())
     }
@@ -391,6 +629,18 @@ fn default_retention() -> Duration {
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 8080))
 }
+fn default_ai_min_severity() -> Severity {
+    Severity::Medium
+}
+fn default_ai_max_per_hour() -> u32 {
+    30
+}
+fn default_ai_timeout() -> Duration {
+    Duration::from_secs(120)
+}
+fn default_ai_max_output_tokens() -> u32 {
+    16_000
+}
 fn default_true() -> bool {
     true
 }
@@ -484,6 +734,57 @@ mod tests {
         assert!(parse(base).is_err());
         assert!(parse(&format!("{base}url_env = \"HOOK\"\n")).is_ok());
         assert!(parse(&format!("{base}url_env = \"HOOK\"\nurl_file = \"/f\"\n")).is_err());
+    }
+
+    #[test]
+    fn ai_section_roundtrips_and_is_validated() {
+        let mut cfg = Config::template(Path::new("/data"));
+        cfg.clm.org = "my-org".into();
+        let mut ai = AiConfig::template(AiProvider::Mistral);
+        ai.enabled = true;
+        ai.effort = AiEffort::High;
+        ai.api_key_file = Some(PathBuf::from("/data/secrets/ai_mistral_key"));
+        cfg.ai = Some(ai);
+        let text = cfg.to_toml().unwrap();
+        assert!(text.contains("[ai]") && text.contains("provider = \"mistral\""));
+        let back = parse(&text).unwrap();
+        let ai = back.ai.unwrap();
+        assert_eq!(ai.effort, AiEffort::High);
+        assert_eq!(ai.endpoint(), "https://api.mistral.ai");
+        assert_eq!(ai.max_per_hour, 30);
+
+        let base = "[clm]\nbase_url = \"https://x.test\"\norg = \"o\"\n[ai]\n";
+        assert!(
+            parse(&format!(
+                "{base}enabled = true\nprovider = \"openai\"\nmodel = \"\"\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&format!(
+                "{base}provider = \"openai\"\nmodel = \"gpt\\\"x\"\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&format!(
+                "{base}provider = \"anthropic\"\nmodel = \"m\"\nbase_url = \"http://x\"\n"
+            ))
+            .is_err()
+        );
+        assert!(parse(&format!("{base}provider = \"other\"\nmodel = \"m\"\n")).is_err());
+        assert!(
+            parse(&format!(
+                "{base}provider = \"anthropic\"\nmodel = \"m\"\napi_key = \"k\"\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&format!(
+                "{base}provider = \"anthropic\"\nmodel = \"claude-opus-5-5\"\n"
+            ))
+            .is_ok()
+        );
     }
 
     #[test]

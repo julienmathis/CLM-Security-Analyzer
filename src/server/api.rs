@@ -19,9 +19,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::AppState;
+use crate::ai::{AiClient, AiError, AiStatus, ModelInfo};
 use crate::clm::ClmClient;
 use crate::clm::model::{Aggregation, AggregationType, SearchRequest};
-use crate::config::{ApiKeySource, SinkConfig};
+use crate::config::{
+    AI_KEY_ENV, AI_KEY_FILE_ENV, AiConfig, AiEffort, AiProvider, ApiKeySource, SinkConfig,
+};
 use crate::finding::Severity;
 use crate::fsutil::{CONFIG_MODE, SECRET_MODE, create_private_dir, write_atomic};
 use crate::metrics::Metrics;
@@ -105,10 +108,13 @@ pub(super) struct StatusView {
     config_path: String,
     last_cycle_at: i64,
     counters: BTreeMap<&'static str, u64>,
+    ai: AiStatus,
 }
 
 async fn status_view(shared: &Shared) -> StatusView {
-    let org = shared.live().await.map(|l| l.config.clm.org.clone());
+    let live = shared.live().await;
+    let org = live.as_ref().map(|l| l.config.clm.org.clone());
+    let ai = live.map_or(AiStatus::Disabled, |l| l.ai.clone());
     StatusView {
         version: env!("CARGO_PKG_VERSION"),
         now: now_secs(),
@@ -121,6 +127,7 @@ async fn status_view(shared: &Shared) -> StatusView {
             .last_cycle_at
             .load(std::sync::atomic::Ordering::Relaxed),
         counters: shared.metrics.snapshot(),
+        ai,
     }
 }
 
@@ -177,6 +184,41 @@ pub(super) struct WebhookSection {
     timeout: Duration,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AiSection {
+    enabled: bool,
+    provider: AiProvider,
+    model: String,
+    effort: AiEffort,
+    /// Empty or absent: the provider's public endpoint.
+    #[serde(default)]
+    base_url: Option<String>,
+    auto_triage: bool,
+    min_severity: Severity,
+    include_evidence: bool,
+    max_per_hour: u32,
+    #[serde(with = "crate::duration::as_str")]
+    timeout: Duration,
+}
+
+impl From<&AiConfig> for AiSection {
+    fn from(ai: &AiConfig) -> Self {
+        Self {
+            enabled: ai.enabled,
+            provider: ai.provider,
+            model: ai.model.clone(),
+            effort: ai.effort,
+            base_url: ai.base_url.clone(),
+            auto_triage: ai.auto_triage,
+            min_severity: ai.min_severity,
+            include_evidence: ai.include_evidence,
+            max_per_hour: ai.max_per_hour,
+            timeout: ai.timeout,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct SettingsView {
     clm: ClmSection,
@@ -184,6 +226,11 @@ pub(super) struct SettingsView {
     storage: StorageSection,
     stdout: StdoutSection,
     webhook: WebhookSection,
+    ai: AiSection,
+    /// Providers whose key is stored in the data directory.
+    ai_keys: BTreeMap<&'static str, bool>,
+    /// A key provided by the environment overrides the stored ones.
+    ai_key_from_env: bool,
     api_key_source: ApiKeySource,
     webhook_url_set: bool,
     /// Sinks configured by hand (e.g. webhooks reading `url_env`), kept as they are.
@@ -207,6 +254,12 @@ pub(super) struct SettingsInput {
     api_key: Option<String>,
     #[serde(default)]
     webhook_url: Option<String>,
+    /// Absent: the AI settings are left as they are.
+    #[serde(default)]
+    ai: Option<AiSection>,
+    /// Key for the provider named in `ai`.
+    #[serde(default)]
+    ai_api_key: Option<String>,
 }
 
 fn secrets_dir(shared: &Shared) -> PathBuf {
@@ -217,6 +270,13 @@ fn api_key_path(shared: &Shared) -> PathBuf {
 }
 fn webhook_url_path(shared: &Shared) -> PathBuf {
     secrets_dir(shared).join("webhook_url")
+}
+/// One key file per provider, so that switching provider keeps the other keys.
+fn ai_key_path(shared: &Shared, provider: AiProvider) -> PathBuf {
+    secrets_dir(shared).join(format!("ai_{}_key", provider.as_str()))
+}
+fn ai_key_from_env() -> bool {
+    std::env::var_os(AI_KEY_FILE_ENV).is_some() || std::env::var_os(AI_KEY_ENV).is_some()
 }
 
 fn is_managed_webhook(sink: &SinkConfig, managed: &std::path::Path) -> bool {
@@ -273,6 +333,16 @@ pub(super) async fn get_settings(State(state): State<AppState>) -> Json<Settings
             timeout: webhook.map_or(Duration::from_secs(10), |w| w.1),
         },
         webhook_url_set: managed.is_file(),
+        ai: AiSection::from(
+            cfg.ai
+                .as_ref()
+                .unwrap_or(&AiConfig::template(AiProvider::Anthropic)),
+        ),
+        ai_keys: AiProvider::ALL
+            .iter()
+            .map(|p| (p.as_str(), ai_key_path(shared, *p).is_file()))
+            .collect(),
+        ai_key_from_env: ai_key_from_env(),
         other_sinks,
         config_exists: shared.config_path.exists(),
         config_error,
@@ -351,28 +421,33 @@ pub(super) async fn put_settings(
             check_https(url, false, "the webhook URL")?;
         }
         let managed = webhook_url_path(shared);
-        let mut sinks: Vec<SinkConfig> = Vec::new();
-        if input.stdout.enabled {
-            sinks.push(SinkConfig::Stdout {
-                min_severity: input.stdout.min_severity,
-            });
-        }
-        if input.webhook.enabled {
-            if webhook_url.is_none() && !managed.is_file() {
-                return Err(ApiError::invalid("the webhook needs a URL"));
+        apply_delivery(
+            &mut cfg,
+            &input.stdout,
+            &input.webhook,
+            webhook_url.is_some(),
+            &managed,
+        )?;
+
+        let provider_key = input
+            .ai_api_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .map(|k| clean_secret(k, "the AI API key"))
+            .transpose()?;
+        let ai_key_target = match input.ai {
+            Some(section) => Some(apply_ai_section(
+                shared,
+                &mut cfg,
+                &section,
+                provider_key.is_some(),
+            )?),
+            None if provider_key.is_some() => {
+                return Err(ApiError::invalid("an AI API key needs the AI settings"));
             }
-            sinks.push(SinkConfig::Webhook {
-                url_env: None,
-                url_file: Some(managed.clone()),
-                min_severity: input.webhook.min_severity,
-                timeout: input.webhook.timeout,
-                allow_insecure_http: false,
-            });
-        }
-        sinks.extend(cfg.sinks.drain(..).filter(|s| {
-            matches!(s, SinkConfig::Webhook { .. }) && !is_managed_webhook(s, &managed)
-        }));
-        cfg.sinks = sinks;
+            None => None,
+        };
+
         cfg.validate()
             .map_err(|e| ApiError::invalid(e.to_string()))?;
         let text = cfg
@@ -381,8 +456,11 @@ pub(super) async fn put_settings(
 
         // Everything is valid: write the secrets first, then the configuration.
         let io = |e: std::io::Error| ApiError::internal("cannot save the settings", &e);
-        if api_key.is_some() || webhook_url.is_some() {
+        if api_key.is_some() || webhook_url.is_some() || provider_key.is_some() {
             create_private_dir(&secrets_dir(shared)).map_err(io)?;
+        }
+        if let (Some(key), Some(path)) = (&provider_key, &ai_key_target) {
+            write_atomic(path, key.as_bytes(), SECRET_MODE).map_err(io)?;
         }
         if let Some(key) = &api_key {
             write_atomic(&api_key_path(shared), key.as_bytes(), SECRET_MODE).map_err(io)?;
@@ -395,6 +473,86 @@ pub(super) async fn put_settings(
     }
     shared.reload_and_wait().await;
     Ok(Json(status_view(shared).await))
+}
+
+/// Rebuilds the sinks managed by the interface; hand-written webhooks are kept.
+fn apply_delivery(
+    cfg: &mut crate::config::Config,
+    stdout: &StdoutSection,
+    webhook: &WebhookSection,
+    new_url: bool,
+    managed: &std::path::Path,
+) -> Result<(), ApiError> {
+    let mut sinks: Vec<SinkConfig> = Vec::new();
+    if stdout.enabled {
+        sinks.push(SinkConfig::Stdout {
+            min_severity: stdout.min_severity,
+        });
+    }
+    if webhook.enabled {
+        if !new_url && !managed.is_file() {
+            return Err(ApiError::invalid("the webhook needs a URL"));
+        }
+        sinks.push(SinkConfig::Webhook {
+            url_env: None,
+            url_file: Some(managed.to_path_buf()),
+            min_severity: webhook.min_severity,
+            timeout: webhook.timeout,
+            allow_insecure_http: false,
+        });
+    }
+    sinks.extend(
+        cfg.sinks
+            .drain(..)
+            .filter(|s| matches!(s, SinkConfig::Webhook { .. }) && !is_managed_webhook(s, managed)),
+    );
+    cfg.sinks = sinks;
+    Ok(())
+}
+
+/// Applies the AI settings to `cfg`. Returns the key file of the chosen provider, where
+/// a new key is to be written.
+fn apply_ai_section(
+    shared: &Shared,
+    cfg: &mut crate::config::Config,
+    section: &AiSection,
+    new_key: bool,
+) -> Result<PathBuf, ApiError> {
+    let mut ai = cfg
+        .ai
+        .take()
+        .filter(|p| p.provider == section.provider)
+        .unwrap_or_else(|| AiConfig::template(section.provider));
+    let base_url = section
+        .base_url
+        .as_deref()
+        .map(|u| u.trim().trim_end_matches('/'))
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned);
+    if let Some(url) = &base_url {
+        check_https(url, ai.allow_insecure_http, "the AI endpoint")?;
+    }
+    let key_path = ai_key_path(shared, section.provider);
+    if section.enabled && !new_key && !key_path.is_file() && !ai_key_from_env() {
+        return Err(ApiError::invalid(format!(
+            "an API key is required for {}",
+            section.provider.as_str()
+        )));
+    }
+    ai.enabled = section.enabled;
+    section.model.trim().clone_into(&mut ai.model);
+    ai.effort = section.effort;
+    ai.base_url = base_url;
+    ai.auto_triage = section.auto_triage;
+    ai.min_severity = section.min_severity;
+    ai.include_evidence = section.include_evidence;
+    ai.max_per_hour = section.max_per_hour;
+    ai.timeout = section.timeout;
+    if new_key || key_path.is_file() {
+        ai.api_key_file = Some(key_path.clone());
+    }
+    cfg.ai = Some(ai);
+    Ok(key_path)
 }
 
 // ------------------------------------------------------------------- connection test
@@ -720,4 +878,116 @@ pub(super) async fn findings(
             .map_err(store_err)?,
         since,
     }))
+}
+
+// -------------------------------------------------------------------------------- AI
+
+/// Deliberately not `Debug`: it may hold the API key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ModelsRequest {
+    provider: AiProvider,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ModelsView {
+    ok: bool,
+    message: String,
+    models: Vec<ModelInfo>,
+    latency_ms: u64,
+}
+
+/// Lists the provider's models with the given key (or the stored one): both a
+/// connection test and the source of the model picker.
+pub(super) async fn ai_models(
+    State(state): State<AppState>,
+    Json(input): Json<ModelsRequest>,
+) -> ApiResult<ModelsView> {
+    let shared = &state.shared;
+    let mut cfg = AiConfig::template(input.provider);
+    cfg.timeout = Duration::from_secs(20);
+    cfg.base_url = input
+        .base_url
+        .as_deref()
+        .map(|u| u.trim().trim_end_matches('/'))
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned);
+    if let Some(url) = &cfg.base_url {
+        check_https(url, false, "the AI endpoint")?;
+    }
+    let key = if let Some(raw) = input.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        SecretString::from(clean_secret(raw, "the AI API key")?)
+    } else {
+        let path = ai_key_path(shared, input.provider);
+        cfg.api_key_file = path.is_file().then_some(path);
+        cfg.resolve_api_key()
+            .map_err(|_| ApiError::invalid("enter an API key to list the models"))?
+    };
+    let client = AiClient::new(&cfg, &key).map_err(|e| ApiError::invalid(e.to_string()))?;
+    let started = Instant::now();
+    let result = client.list_models().await;
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(Json(match result {
+        Ok(models) => ModelsView {
+            ok: true,
+            message: format!("Connected: {} models available", models.len()),
+            models,
+            latency_ms,
+        },
+        Err(e) => ModelsView {
+            ok: false,
+            message: e.to_string(),
+            models: Vec::new(),
+            latency_ms,
+        },
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct TriageView {
+    triage: crate::ai::Triage,
+}
+
+/// Triages one finding now, with the configured provider.
+pub(super) async fn triage_finding(
+    State(state): State<AppState>,
+    Path(fingerprint): Path<String>,
+) -> ApiResult<TriageView> {
+    if fingerprint.is_empty()
+        || fingerprint.len() > 128
+        || !fingerprint.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(ApiError::invalid("invalid finding id"));
+    }
+    let live = state.shared.live().await.ok_or_else(ApiError::not_ready)?;
+    let triager = live.triager.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            match &live.ai {
+                AiStatus::Error { message } => format!("AI triage is unavailable: {message}"),
+                _ => "AI triage is not enabled (see Settings)".to_owned(),
+            },
+        )
+    })?;
+    let finding = live
+        .store
+        .finding(&fingerprint)
+        .await
+        .map_err(|e| ApiError::internal("cannot read the finding", &e))?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such finding"))?;
+    match triager.triage(&finding).await {
+        Ok(triage) => Ok(Json(TriageView { triage })),
+        Err(e @ AiError::Budget(_)) => {
+            Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, e.to_string()))
+        }
+        Err(e @ AiError::Store(_)) => Err(ApiError::internal("cannot store the triage", &e)),
+        Err(e) => {
+            tracing::warn!(%fingerprint, error = %e, "on-demand AI triage failed");
+            Err(ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))
+        }
+    }
 }

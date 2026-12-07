@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::finding::Finding;
 
 /// Current schema version, stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE rule_state (
@@ -45,6 +45,15 @@ CREATE TABLE findings (
     payload     TEXT NOT NULL
 );
 CREATE INDEX findings_by_rule_group ON findings (rule_id, group_key, detected_at);
+";
+
+/// Version 2: advisory AI triage, one per finding (the latest one).
+const SCHEMA_V2: &str = "
+CREATE TABLE triage (
+    fingerprint TEXT PRIMARY KEY,
+    created_at  INTEGER NOT NULL,
+    payload     TEXT NOT NULL
+);
 ";
 
 /// Errors raised by the store.
@@ -123,9 +132,14 @@ impl Store {
         if version > SCHEMA_VERSION {
             return Err(StoreError::FutureSchema(version));
         }
-        if version < 1 {
+        if version < SCHEMA_VERSION {
             let tx = conn.transaction()?;
-            tx.execute_batch(SCHEMA_V1)?;
+            if version < 1 {
+                tx.execute_batch(SCHEMA_V1)?;
+            }
+            if version < 2 {
+                tx.execute_batch(SCHEMA_V2)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -376,7 +390,7 @@ impl Store {
     }
 
     /// Findings detected since `since`, most recent first, as stored (JSON), at most
-    /// `limit`.
+    /// `limit`. A finding that was triaged carries its triage under `"triage"`.
     pub async fn recent_findings(
         &self,
         limit: u32,
@@ -384,18 +398,83 @@ impl Store {
     ) -> Result<Vec<serde_json::Value>, StoreError> {
         self.with(move |c| {
             let mut stmt = c.prepare(
-                "SELECT payload FROM findings WHERE detected_at >= ?1
-                 ORDER BY detected_at DESC, fingerprint LIMIT ?2",
+                "SELECT f.payload, t.payload FROM findings f
+                 LEFT JOIN triage t ON t.fingerprint = f.fingerprint
+                 WHERE f.detected_at >= ?1
+                 ORDER BY f.detected_at DESC, f.fingerprint LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![since, limit], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![since, limit], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
             let mut out = Vec::new();
-            for payload in rows {
+            for row in rows {
+                let (finding, triage) = row?;
                 // A payload that no longer parses is skipped rather than failing the list.
-                if let Ok(v) = serde_json::from_str(&payload?) {
+                if let Some(v) = with_triage(&finding, triage.as_deref()) {
                     out.push(v);
                 }
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// One finding (with its triage, if any).
+    pub async fn finding(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        let fingerprint = fingerprint.to_owned();
+        self.with(move |c| {
+            let row = c
+                .query_row(
+                    "SELECT f.payload, t.payload FROM findings f
+                     LEFT JOIN triage t ON t.fingerprint = f.fingerprint
+                     WHERE f.fingerprint = ?1",
+                    [&fingerprint],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?;
+            Ok(row.and_then(|(f, t)| with_triage(&f, t.as_deref())))
+        })
+        .await
+    }
+
+    /// Stores (or replaces) the triage of a finding.
+    pub async fn save_triage(
+        &self,
+        fingerprint: &str,
+        created_at: i64,
+        triage: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let (fp, payload) = (fingerprint.to_owned(), serde_json::to_string(triage)?);
+        self.with(move |c| {
+            c.execute(
+                "INSERT INTO triage (fingerprint, created_at, payload) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (fingerprint) DO UPDATE
+                 SET created_at = excluded.created_at, payload = excluded.payload",
+                params![fp, created_at, payload],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Triage of a finding, if any.
+    pub async fn triage_of(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        let fingerprint = fingerprint.to_owned();
+        self.with(move |c| {
+            let payload: Option<String> = c
+                .query_row(
+                    "SELECT payload FROM triage WHERE fingerprint = ?1",
+                    [&fingerprint],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(payload.and_then(|p| serde_json::from_str(&p).ok()))
         })
         .await
     }
@@ -427,11 +506,27 @@ impl Store {
             let mut removed = tx.execute("DELETE FROM series WHERE bucket_start < ?1", [cutoff])?;
             removed += tx.execute("DELETE FROM seen_values WHERE last_seen < ?1", [cutoff])?;
             removed += tx.execute("DELETE FROM findings WHERE detected_at < ?1", [cutoff])?;
+            removed += tx.execute(
+                "DELETE FROM triage WHERE fingerprint NOT IN (SELECT fingerprint FROM findings)",
+                [],
+            )?;
             tx.commit()?;
             Ok(removed)
         })
         .await
     }
+}
+
+/// Parses a stored finding and attaches its triage under `"triage"`.
+fn with_triage(finding: &str, triage: Option<&str>) -> Option<serde_json::Value> {
+    let mut v: serde_json::Value = serde_json::from_str(finding).ok()?;
+    if let (Some(obj), Some(t)) = (
+        v.as_object_mut(),
+        triage.and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok()),
+    ) {
+        obj.insert("triage".into(), t);
+    }
+    Some(v)
 }
 
 #[cfg(test)]
@@ -562,6 +657,21 @@ mod tests {
         let recent = store.recent_findings(2, day).await.unwrap();
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0]["detected_at"], day + 86_400 + 5);
+        assert!(recent[0].get("triage").is_none());
+
+        // A triage is attached to its finding, replaced on re-triage, purged with it.
+        let fp = recent[0]["fingerprint"].as_str().unwrap().to_owned();
+        let triage = serde_json::json!({"verdict": "suspicious", "confidence": 40});
+        store.save_triage(&fp, day, &triage).await.unwrap();
+        let updated = serde_json::json!({"verdict": "likely_benign", "confidence": 70});
+        store.save_triage(&fp, day + 1, &updated).await.unwrap();
+        let recent = store.recent_findings(2, day).await.unwrap();
+        assert_eq!(recent[0]["triage"]["verdict"], "likely_benign");
+        assert_eq!(
+            store.finding(&fp).await.unwrap().unwrap()["triage"]["confidence"],
+            70
+        );
+        assert!(store.finding("missing").await.unwrap().is_none());
 
         let histogram = store.finding_histogram(day).await.unwrap();
         assert_eq!(
@@ -586,5 +696,31 @@ mod tests {
         let path = dir.path().join("state.db");
         drop(Store::open(&path).unwrap());
         assert!(Store::open(&path).is_ok());
+    }
+
+    #[tokio::test]
+    async fn version_1_databases_gain_the_triage_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO findings VALUES ('fp', 'r', '', 'high', 10, '{\"fingerprint\":\"fp\"}')",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let triage = serde_json::json!({"verdict": "suspicious"});
+        store.save_triage("fp", 20, &triage).await.unwrap();
+        assert_eq!(
+            store.finding("fp").await.unwrap().unwrap()["triage"],
+            triage
+        );
+        // Purging the finding purges its triage.
+        store.purge(100).await.unwrap();
+        assert!(store.triage_of("fp").await.unwrap().is_none());
     }
 }

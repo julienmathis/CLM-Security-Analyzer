@@ -897,7 +897,8 @@ body {
 
 /* -------------------------------------------------------------------- forms */
 
-label.field {
+label.field,
+div.field {
   display: grid;
   align-content: start;
   gap: 6px;
@@ -906,7 +907,8 @@ label.field {
   font-weight: 500;
 }
 
-label.field .help {
+label.field .help,
+div.field .help {
   font-weight: 400;
   color: var(--faint);
   font-size: 12px;
@@ -1666,5 +1668,255 @@ select {
   *::after {
     animation: none !important;
     transition: none !important;
+  }
+}
+
+/* ---------------------------------------------------------------- AI triage */
+
+.segmented.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.provider-mark {
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  display: inline-block;
+  flex: none;
+  box-shadow: 0 0 14px -2px currentColor;
+}
+
+.provider-mark.anthropic {
+  color: #d97757;
+  background: linear-gradient(135deg, #f0a37f, #d97757);
+}
+
+.provider-mark.openai {
+  color: #10a37f;
+  background: linear-gradient(135deg, #34d399, #10a37f);
+}
+
+.provider-mark.mistral {
+  color: #fa520f;
+  background: linear-gradient(135deg, #ffd800, #fa520f);
+}
+
+.ai-card {
+  position: relative;
+  overflow: hidden;
+  margin-top: 18px;
+}
+
+.ai-card::before {
+  content: "";
+  position: absolute;
+  inset: -40% -10% auto auto;
+  width: 360px;
+  height: 360px;
+  background: radial-gradient(circle, rgba(167, 139, 250, 0.16), transparent 65%);
+  pointer-events: none;
+}
+
+.badge-new {
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: #031018;
+  background: var(--accent);
+}
+
+.ai-options {
+  margin-top: 18px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 22px;
+}
+
+.banner.ai-notice {
+  margin: 16px 0 0;
+  border-color: rgba(167, 139, 250, 0.3);
+  background: rgba(167, 139, 250, 0.08);
+  font-size: 12.5px;
+}
+
+.banner.ai-notice b {
+  display: inline;
+}
+
+.ai-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+  padding: 1px 7px 1px 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: #031018;
+  background: var(--accent);
+}
+
+.ai-tag.bad {
+  color: #fecdd3;
+  background: rgba(244, 63, 94, 0.25);
+}
+
+.ai-tag .ico {
+  width: 12px;
+  height: 12px;
+}
+
+.verdict {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+
+.verdict .ico {
+  width: 14px;
+  height: 14px;
+}
+
+.verdict.small {
+  padding: 1px 8px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.verdict.bad {
+  color: #fb7185;
+  background: rgba(244, 63, 94, 0.12);
+}
+
+.verdict.warn {
+  color: #fdba74;
+  background: rgba(251, 146, 60, 0.12);
+}
+
+.verdict.ok {
+  color: #6ee7b7;
+  background: rgba(52, 211, 153, 0.1);
+}
+
+.verdict.neutral {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.1);
+}
+
+.triage h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+
+.triage > .row {
+  margin-bottom: 10px;
+}
+
+.triage-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid transparent;
+  background:
+    linear-gradient(#0d1528, #0a1122) padding-box,
+    linear-gradient(135deg, rgba(34, 211, 238, 0.55), rgba(192, 132, 252, 0.55)) border-box;
+  box-shadow: 0 18px 40px -24px rgba(129, 140, 248, 0.6);
+  animation: rise 0.3s;
+}
+
+.triage-card.bad {
+  background:
+    linear-gradient(#150d1a, #0f0a16) padding-box,
+    linear-gradient(135deg, rgba(244, 63, 94, 0.7), rgba(192, 132, 252, 0.5)) border-box;
+}
+
+.triage-card.thinking {
+  background:
+    linear-gradient(#0d1528, #0a1122) padding-box,
+    linear-gradient(90deg, #22d3ee, #c084fc, #22d3ee) border-box;
+  background-size:
+    100% 100%,
+    200% 100%;
+  animation: shimmer-border 1.6s linear infinite;
+}
+
+@keyframes shimmer-border {
+  to {
+    background-position:
+      0 0,
+      -200% 0;
+  }
+}
+
+.triage-summary {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.triage-card .muted {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.confidence {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.confidence .gauge {
+  width: 90px;
+  margin-top: 0;
+}
+
+.confidence .gauge > i {
+  background: var(--accent);
+}
+
+.actions {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.actions li::marker {
+  color: var(--cyan);
+  font-weight: 700;
+}
+
+.triage-foot {
+  font-size: 11.5px;
+  color: var(--faint);
+  font-family: var(--mono);
+}
+
+.triage-note {
+  margin-top: 8px;
+  font-size: 11.5px;
+}
+
+@media (max-width: 760px) {
+  .segmented.three {
+    grid-template-columns: 1fr;
   }
 }

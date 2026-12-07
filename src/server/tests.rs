@@ -297,3 +297,88 @@ async fn rules_can_be_created_toggled_and_deleted() {
         .await;
     assert_eq!(code, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn ai_settings_keep_keys_write_only() {
+    let h = Harness::start().await;
+    h.settled().await;
+    let mut body = settings("acme", Some("clm-key-value"));
+    body["ai"] = json!({
+        "enabled": true, "provider": "mistral", "model": "mistral-medium-latest",
+        "effort": "high", "base_url": "", "auto_triage": true, "min_severity": "high",
+        "include_evidence": false, "max_per_hour": 10, "timeout": "60s"
+    });
+    // Enabling AI without a key is refused.
+    let (code, _) = h
+        .call(reqwest::Method::PUT, "/api/settings", Some(body.clone()))
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let ai_secret = "mistral-secret-key-value";
+    body["ai_api_key"] = json!(ai_secret);
+    let (code, status) = h
+        .call(reqwest::Method::PUT, "/api/settings", Some(body.clone()))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{status}");
+    assert_eq!(status["ai"]["state"], "ready", "{status}");
+    assert_eq!(status["ai"]["provider"], "mistral");
+    assert_eq!(status["ai"]["effort"], "high");
+
+    let (_, view) = h.call(reqwest::Method::GET, "/api/settings", None).await;
+    assert_eq!(view["ai"]["model"], "mistral-medium-latest");
+    assert_eq!(view["ai"]["include_evidence"], false);
+    assert_eq!(view["ai_keys"]["mistral"], true);
+    assert_eq!(view["ai_keys"]["anthropic"], false);
+    assert!(!view.to_string().contains(ai_secret));
+    let key_file = h.shared.data_dir.join("secrets").join("ai_mistral_key");
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), ai_secret);
+    let config = std::fs::read_to_string(&h.shared.config_path).unwrap();
+    assert!(config.contains("[ai]") && !config.contains(ai_secret));
+
+    // Plain HTTP endpoints are refused.
+    body["ai"]["base_url"] = json!("http://llm.example.test");
+    let (code, _) = h
+        .call(reqwest::Method::PUT, "/api/settings", Some(body))
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Unknown findings and malformed ids.
+    let (code, _) = h
+        .call(reqwest::Method::POST, "/api/findings/abc/triage", None)
+        .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _) = h
+        .call(reqwest::Method::POST, "/api/findings/a%2Fb/triage", None)
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Listing models needs a key for that provider.
+    let (code, _) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/ai/models",
+            Some(json!({"provider": "openai"})),
+        )
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn triage_is_refused_while_ai_is_disabled() {
+    let h = Harness::start().await;
+    h.settled().await;
+    let (code, status) = h
+        .call(
+            reqwest::Method::PUT,
+            "/api/settings",
+            Some(settings("acme", Some("k"))),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(status["ai"]["state"], "disabled");
+    let (code, body) = h
+        .call(reqwest::Method::POST, "/api/findings/abc/triage", None)
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(body["error"].as_str().unwrap().contains("not enabled"));
+}

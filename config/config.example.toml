@@ -45,3 +45,17 @@ min_severity = "info"
 # url_env = "CLM_SA_WEBHOOK_URL"   # or: url_file = "/run/secrets/webhook_url"
 # min_severity = "medium"
 # timeout = "10s"
+
+# Optional AI triage of findings (advisory only). See docs/AI.md.
+# The key is read from CLM_SA_AI_API_KEY_FILE, ai.api_key_file or CLM_SA_AI_API_KEY.
+# [ai]
+# enabled = true
+# provider = "anthropic"          # anthropic | openai | mistral
+# model = "claude-opus-5-5"       # as listed by the provider
+# effort = "default"              # default | low | medium | high
+# api_key_file = "/run/secrets/ai_api_key"
+# auto_triage = true
+# min_severity = "medium"
+# include_evidence = true         # send sample log lines to the provider
+# max_per_hour = 30
+# timeout = "2m"

@@ -80,6 +80,7 @@
     info: "M12 16v-4m0-4h.01M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
     radar: "M12 12 19 5M21 12a9 9 0 1 1-9-9m5 9a5 5 0 1 1-5-5",
     refresh: "M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5",
+    brain: "M7 4h10a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Zm5 3.5 1.2 3.3 3.3 1.2-3.3 1.2L12 16.5l-1.2-3.3L7.5 12l3.3-1.2L12 7.5ZM9 1v3m6-3v3M9 20v3m6-3v3M1 9h3m-3 6h3m16-6h3m-3 6h3",
   };
 
   const state = {
@@ -334,7 +335,14 @@
 
   function statusPill() {
     const info = engineInfo(state.status);
-    return h("span", { class: "pill", id: "status-pill" }, h("span", { class: `dot ${info.cls}` }), info.label);
+    const ai = state.status && state.status.ai;
+    const aiTag =
+      ai && ai.state === "ready"
+        ? h("span", { class: "ai-tag", title: `AI triage: ${PROVIDERS[ai.provider] ? PROVIDERS[ai.provider].label : ai.provider} · ${ai.model}` }, icon("brain"), "AI")
+        : ai && ai.state === "error"
+          ? h("span", { class: "ai-tag bad", title: `AI triage unavailable: ${ai.message}` }, icon("brain"), "AI")
+          : null;
+    return h("span", { class: "pill", id: "status-pill" }, h("span", { class: `dot ${info.cls}` }), info.label, aiTag);
   }
 
   async function refreshStatus() {
@@ -541,6 +549,87 @@
 
   const KIND_ICON = { threshold: "gauge", anomaly: "pulse", new_value: "sparkle", trend: "trend" };
 
+  const VERDICTS = {
+    likely_malicious: { label: "Likely malicious", cls: "bad" },
+    suspicious: { label: "Suspicious", cls: "warn" },
+    likely_benign: { label: "Likely benign", cls: "ok" },
+    inconclusive: { label: "Inconclusive", cls: "neutral" },
+  };
+  const PROVIDERS = {
+    anthropic: { label: "Claude", vendor: "Anthropic", model: "claude-opus-5-5", key: "sk-ant-…" },
+    openai: { label: "ChatGPT", vendor: "OpenAI", model: "", key: "sk-…" },
+    mistral: { label: "Mistral", vendor: "Mistral AI", model: "mistral-medium-latest", key: "API key" },
+  };
+  const EFFORTS = [
+    ["default", "Provider default"],
+    ["low", "Low"],
+    ["medium", "Medium"],
+    ["high", "High"],
+  ];
+
+  function verdictBadge(t, small) {
+    const v = VERDICTS[t.verdict] || VERDICTS.inconclusive;
+    return h("span", { class: `verdict ${v.cls}${small ? " small" : ""}`, title: `AI triage: ${v.label} (${t.confidence}%)` }, icon("brain"), small ? `${t.confidence}%` : v.label);
+  }
+
+  function aiReady() {
+    return state.status && state.status.ai && state.status.ai.state === "ready";
+  }
+
+  function triageSection(f) {
+    const box = h("section", { class: "triage" });
+    const draw = (busy, error) => {
+      clear(box);
+      const head = h("div", { class: "row", style: "justify-content:space-between" }, h("h3", null, icon("brain"), "AI triage"));
+      box.append(head);
+      if (aiReady()) {
+        const btn = h("button", { class: "btn small", type: "button", disabled: busy }, icon(busy ? "clock" : "sparkle"), busy ? "Analysing…" : f.triage ? "Re-analyse" : "Analyse with AI");
+        btn.addEventListener("click", async () => {
+          draw(true);
+          try {
+            const r = await api("POST", `/api/findings/${encodeURIComponent(f.fingerprint)}/triage`);
+            f.triage = r.triage;
+            draw(false);
+          } catch (err) {
+            draw(false, err.message);
+          }
+        });
+        head.append(btn);
+      }
+      if (error) box.append(h("div", { class: "test-result bad" }, icon("alert"), h("div", { text: error })));
+      if (busy) {
+        box.append(h("div", { class: "triage-card thinking" }, h("div", { class: "skeleton", style: "height:14px;width:60%" }), h("div", { class: "skeleton", style: "height:12px;width:90%" }), h("div", { class: "skeleton", style: "height:12px;width:75%" })));
+        return;
+      }
+      const t = f.triage;
+      if (!t) {
+        box.append(h("div", { class: "faint", text: aiReady() ? "Not analysed yet." : "AI triage is off. Enable it in Settings to get a verdict, a summary and next steps for each finding." }));
+        return;
+      }
+      const v = VERDICTS[t.verdict] || VERDICTS.inconclusive;
+      const bar = h("i");
+      const provider = PROVIDERS[t.provider] ? PROVIDERS[t.provider].label : t.provider;
+      box.append(
+        h(
+          "div",
+          { class: `triage-card ${v.cls}` },
+          h("div", { class: "row", style: "justify-content:space-between;gap:12px" }, verdictBadge(t), h("div", { class: "confidence" }, h("span", { class: "faint", text: "Confidence" }), h("div", { class: "gauge" }, bar), h("b", { text: `${t.confidence}%` }))),
+          h("p", { class: "triage-summary", text: t.summary }),
+          t.analysis ? h("p", { class: "muted", text: t.analysis }) : null,
+          t.recommended_actions && t.recommended_actions.length ? h("div", null, h("div", { class: "stat-label", text: "Next steps" }), h("ol", { class: "actions" }, t.recommended_actions.map((a) => h("li", { text: a })))) : null,
+          t.attack_techniques && t.attack_techniques.length ? h("div", { class: "row", style: "flex-wrap:wrap;gap:6px" }, t.attack_techniques.map((id) => h("span", { class: "tag", text: id }))) : null,
+          h("div", { class: "triage-foot" }, `${provider} · ${t.model} · effort ${t.effort} · ${fmtRel(t.created_at)}${t.evidence_sent ? "" : " · without log samples"}`),
+        ),
+        h("div", { class: "faint triage-note", text: "Advisory only: generated by a language model from log data that attackers can influence. Check before acting." }),
+      );
+      requestAnimationFrame(() => {
+        bar.style.width = `${t.confidence}%`;
+      });
+    };
+    draw(false);
+    return box;
+  }
+
   function findingRow(f, i) {
     const row = h(
       "div",
@@ -552,7 +641,7 @@
         h("div", { class: "finding-title", text: f.title }),
         h("div", { class: "finding-sub" }, h("span", { class: "kind" }, icon(KIND_ICON[f.kind] || "info"), f.group ? f.group : "all"), " · ", f.summary || f.rule_id),
       ),
-      h("div", { class: "finding-side" }, sevChip(f.severity), h("span", { class: "faint", text: fmtRel(f.detected_at), title: f.time })),
+      h("div", { class: "finding-side" }, h("div", { class: "row", style: "gap:6px" }, f.triage ? verdictBadge(f.triage, true) : null, sevChip(f.severity)), h("span", { class: "faint", text: fmtRel(f.detected_at), title: f.time })),
     );
     row.style.color = "inherit";
     row.querySelector(".bar").style.color = SEV_COLORS[f.severity] || SEV_COLORS.info;
@@ -581,6 +670,7 @@
       h("div", { class: "row" }, sevChip(f.severity), h("span", { class: "kind" }, icon(KIND_ICON[f.kind] || "info"), f.kind.replace("_", " ")), h("div", { style: "flex:1" }), h("button", { class: "btn ghost small", onclick: close, "aria-label": "Close" }, icon("x"))),
       h("h2", { text: f.title }),
       h("div", { class: "muted", text: f.summary }),
+      triageSection(f),
       h(
         "section",
         null,
@@ -1156,6 +1246,7 @@
     const hookTimeout = fieldInput("webhook_timeout", cfg.webhook.timeout, { mono: true });
     const hookUrl = h("input", { type: "password", autocomplete: "off", class: "mono", placeholder: cfg.webhook_url_set ? "•••••••• (leave empty to keep)" : "https://hooks.example.com/…", "aria-label": "Webhook URL" });
 
+    const ai = aiSettings(cfg);
     const save = h("button", { class: "btn primary", type: "button" }, icon("check"), cfg.config_exists ? "Save and apply" : "Save and start the engine");
     save.addEventListener("click", () =>
       withBusy(save, async () => {
@@ -1169,10 +1260,13 @@
           };
           if (apiKey.value.trim()) body.api_key = apiKey.value.trim();
           if (hookUrl.value.trim()) body.webhook_url = hookUrl.value.trim();
+          body.ai = ai.read();
+          if (ai.key()) body.ai_api_key = ai.key();
           const status = await api("PUT", "/api/settings", body);
           state.status = status;
           apiKey.value = "";
           hookUrl.value = "";
+          ai.clearKey();
           if (status.engine.state === "running") {
             toast("Settings applied: the engine is running");
             go("#/overview");
@@ -1244,9 +1338,161 @@
         engineBanner(),
         cfg.config_error ? h("div", { class: "banner bad" }, icon("alert"), h("div", null, h("b", { text: "The configuration file cannot be used; showing defaults" }), h("span", { class: "muted", text: cfg.config_error }))) : null,
         h("div", { class: "grid-2" }, h("div", { class: "stack" }, connection, advanced), h("div", { class: "stack" }, analysis, delivery)),
+        ai.node,
         h("div", { class: "savebar" }, h("span", { class: "muted", text: "Secrets are write-only: they are never sent back to the browser." }), h("div", { class: "spacer" }), save),
       ]),
     );
+  }
+
+
+  // ---------------------------------------------------------------- AI settings
+
+  function aiSettings(cfg) {
+    const a = cfg.ai;
+    let provider = a.provider;
+    const enabled = h("input", { type: "checkbox", checked: a.enabled });
+    const model = h("input", { type: "text", class: "mono", value: a.model, list: "ai-models", autocomplete: "off", spellcheck: "false", "aria-label": "Model" });
+    const models = h("datalist", { id: "ai-models" });
+    const keyState = h("span");
+    const key = h("input", { type: "password", autocomplete: "new-password", class: "mono", "aria-label": "AI provider API key" });
+    const baseUrl = fieldInput("ai_base_url", a.base_url || "", { mono: true });
+    const out = h("div");
+    let effort = a.effort;
+    const effortChips = h(
+      "div",
+      { class: "chips", role: "radiogroup", "aria-label": "Effort" },
+      EFFORTS.map(([value, label]) =>
+        h("button", {
+          type: "button",
+          class: `chip ${value === effort ? "on" : ""}`,
+          role: "radio",
+          "aria-checked": String(value === effort),
+          text: label,
+          onclick: (e) => {
+            effort = value;
+            effortChips.querySelectorAll(".chip").forEach((c) => {
+              c.classList.remove("on");
+              c.setAttribute("aria-checked", "false");
+            });
+            e.currentTarget.classList.add("on");
+            e.currentTarget.setAttribute("aria-checked", "true");
+          },
+        }),
+      ),
+    );
+    const auto = h("input", { type: "checkbox", checked: a.auto_triage });
+    const minSev = select("ai_min", a.min_severity, SEVERITIES.slice().reverse());
+    const evidence = h("input", { type: "checkbox", checked: a.include_evidence });
+    const perHour = h("input", { type: "number", value: a.max_per_hour, min: 1, max: 1000, "aria-label": "Calls per hour" });
+    const timeout = fieldInput("ai_timeout", a.timeout, { mono: true });
+    const vendor = h("b");
+    const notice = h("span");
+
+    const drawProvider = () => {
+      const p = PROVIDERS[provider];
+      const stored = cfg.ai_keys && cfg.ai_keys[provider];
+      clear(keyState);
+      keyState.className = `secret-state ${stored || cfg.ai_key_from_env ? "" : "none"}`;
+      keyState.append(icon(stored || cfg.ai_key_from_env ? "check" : "alert"), cfg.ai_key_from_env ? "Provided by the environment" : stored ? "Stored" : "No key yet");
+      key.placeholder = stored ? "•••••••• (leave empty to keep)" : p.key;
+      baseUrl.placeholder = { anthropic: "https://api.anthropic.com", openai: "https://api.openai.com", mistral: "https://api.mistral.ai" }[provider];
+      vendor.textContent = p.vendor;
+      clear(notice);
+      notice.append("Findings — rule, counts, group", evidence.checked ? " and sample log lines" : "", " — are sent to ", vendor, ". Make sure your data policy allows it.");
+      clear(models);
+      clear(out);
+    };
+    evidence.addEventListener("change", drawProvider);
+
+    const providerSeg = h(
+      "div",
+      { class: "segmented three", role: "radiogroup", "aria-label": "Provider" },
+      Object.entries(PROVIDERS).map(([id, p]) =>
+        h(
+          "button",
+          {
+            type: "button",
+            class: `segment provider-${id} ${id === provider ? "on" : ""}`,
+            role: "radio",
+            "aria-checked": String(id === provider),
+            onclick: (e) => {
+              const previous = PROVIDERS[provider];
+              provider = id;
+              providerSeg.querySelectorAll(".segment").forEach((b) => {
+                b.classList.remove("on");
+                b.setAttribute("aria-checked", "false");
+              });
+              e.currentTarget.classList.add("on");
+              e.currentTarget.setAttribute("aria-checked", "true");
+              if (!model.value.trim() || model.value.trim() === previous.model || id !== a.provider) model.value = id === a.provider ? a.model : PROVIDERS[id].model;
+              key.value = "";
+              drawProvider();
+            },
+          },
+          h("b", null, h("span", { class: `provider-mark ${id}` }), p.label),
+          h("span", { text: p.vendor }),
+        ),
+      ),
+    );
+
+    const load = h("button", { class: "btn", type: "button" }, icon("refresh"), "Test key and load models");
+    load.addEventListener("click", () =>
+      withBusy(load, async () => {
+        clear(out);
+        clear(models);
+        try {
+          const r = await api("POST", "/api/ai/models", { provider, base_url: baseUrl.value.trim() || null, api_key: key.value.trim() || null });
+          if (r.ok) {
+            r.models.forEach((m) => models.append(h("option", { value: m.id, text: m.label })));
+            if (!model.value.trim() && r.models.length) model.value = r.models[r.models.length - 1].id;
+          }
+          out.append(h("div", { class: `test-result ${r.ok ? "ok" : "bad"}` }, icon(r.ok ? "check" : "alert"), h("div", null, h("b", { text: r.ok ? "Key accepted" : "Request failed" }), h("div", { text: r.ok ? `${r.models.length} models: pick one in the Model field` : r.message })), h("div", { style: "flex:1" }), h("span", { class: "faint", text: `${r.latency_ms} ms` })));
+        } catch (err) {
+          out.append(h("div", { class: "test-result bad" }, icon("alert"), h("div", { text: err.message })));
+        }
+      }),
+    );
+
+    drawProvider();
+    const node = h(
+      "div",
+      { class: "card ai-card" },
+      h("div", { class: "row", style: "justify-content:space-between;gap:16px;flex-wrap:wrap" }, h("h2", null, icon("brain"), "AI triage", h("span", { class: "badge-new", text: "beta" })), h("label", { class: "switch" }, enabled, h("span", { class: "track" }), "Enabled")),
+      h("p", { class: "hint", text: "A language model reviews each new finding and adds a verdict, a confidence, a short analysis and next steps. Detection stays rule-based: the model never creates, hides or changes a finding." }),
+      providerSeg,
+      h(
+        "div",
+        { class: "form-grid", style: "margin-top:16px" },
+        h("label", { class: "field" }, h("span", { class: "row", style: "justify-content:space-between" }, "API key", keyState), key),
+        h("label", { class: "field" }, h("span", null, "Model"), model, models, h("span", { class: "help", text: "Type an id, or load the list from the provider" })),
+        h("div", { class: "field" }, h("span", null, "Reasoning effort"), effortChips, h("span", { class: "help", text: "Higher: deeper analysis, slower, costlier. Provider default works with every model." })),
+        field("Endpoint", baseUrl, "Leave empty for the public API; set a proxy or regional gateway"),
+      ),
+      h("div", { class: "row", style: "margin-top:14px" }, load),
+      out,
+      h("div", { class: "ai-options" }, h("label", { class: "switch" }, auto, h("span", { class: "track" }), "Analyse new findings automatically"), h("div", { class: "row" }, h("span", { class: "faint", text: "from" }), h("div", { style: "width:150px" }, minSev)), h("label", { class: "switch" }, evidence, h("span", { class: "track" }), "Send sample log lines")),
+      h("div", { class: "form-grid-3", style: "margin-top:14px" }, field("Calls per hour", perHour, "Budget, automatic and manual"), field("Timeout", timeout)),
+      h("div", { class: "banner ai-notice" }, icon("shield"), notice),
+    );
+    return {
+      node,
+      read: () => ({
+        enabled: enabled.checked,
+        provider,
+        model: model.value.trim(),
+        effort,
+        base_url: baseUrl.value.trim() || null,
+        auto_triage: auto.checked,
+        min_severity: minSev.value,
+        include_evidence: evidence.checked,
+        max_per_hour: Number(perHour.value),
+        timeout: timeout.value.trim(),
+      }),
+      key: () => key.value.trim(),
+      clearKey: () => {
+        key.value = "";
+      },
+    };
   }
 
   // ----------------------------------------------------------------------- boot

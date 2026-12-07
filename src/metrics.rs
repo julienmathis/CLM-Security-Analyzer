@@ -16,6 +16,14 @@ pub struct Metrics {
     pub sink_errors: AtomicU64,
     /// Fetches that hit the document cap: some logs were not inspected.
     pub truncated_fetches: AtomicU64,
+    /// Calls sent to the AI provider.
+    pub ai_requests: AtomicU64,
+    /// Failed AI triages (transport, refusal, invalid answer...).
+    pub ai_errors: AtomicU64,
+    /// Findings triaged by the AI provider.
+    pub ai_triaged: AtomicU64,
+    /// Triages skipped: hourly budget reached or queue full.
+    pub ai_skipped: AtomicU64,
     /// Unix time of the last completed scheduling cycle (0 before the first one).
     pub last_cycle_at: AtomicI64,
 }
@@ -38,7 +46,7 @@ impl Metrics {
             .collect()
     }
 
-    fn counters(&self) -> [(&'static str, &'static str, &AtomicU64); 9] {
+    fn counters(&self) -> [(&'static str, &'static str, &AtomicU64); 13] {
         [
             (
                 "clmsa_api_requests_total",
@@ -84,6 +92,26 @@ impl Metrics {
                 "clmsa_truncated_fetches_total",
                 "Document fetches that hit the configured cap",
                 &self.truncated_fetches,
+            ),
+            (
+                "clmsa_ai_requests_total",
+                "Calls sent to the AI provider",
+                &self.ai_requests,
+            ),
+            (
+                "clmsa_ai_errors_total",
+                "Failed AI triages",
+                &self.ai_errors,
+            ),
+            (
+                "clmsa_ai_triaged_total",
+                "Findings triaged by the AI provider",
+                &self.ai_triaged,
+            ),
+            (
+                "clmsa_ai_skipped_total",
+                "Triages skipped (hourly budget reached or queue full)",
+                &self.ai_skipped,
             ),
         ]
     }

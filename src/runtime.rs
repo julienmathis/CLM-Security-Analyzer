@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::sync::{Mutex, Notify, RwLock, watch};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
 
+use crate::ai::{AiStatus, Triager};
 use crate::clm::ClmClient;
 use crate::config::Config;
 use crate::engine::Engine;
@@ -46,6 +47,9 @@ pub struct Live {
     pub config: Config,
     pub client: ClmClient,
     pub store: Store,
+    pub ai: AiStatus,
+    /// Set when `ai` is ready: serves on-demand triage from the interface.
+    pub triager: Option<Arc<Triager>>,
 }
 
 /// State shared between the supervisor and the HTTP server.
@@ -129,9 +133,13 @@ impl Shared {
 pub async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     loop {
         let (stop_tx, stop_rx) = watch::channel(false);
-        let task = start(&shared)
-            .await
-            .map(|engine| tokio::spawn(Arc::new(engine).run(stop_rx)));
+        let mut tasks = Vec::new();
+        if let Some(started) = start(&shared).await {
+            tasks.push(tokio::spawn(Arc::new(started.engine).run(stop_rx.clone())));
+            if let Some((triager, queue)) = started.triage {
+                tasks.push(tokio::spawn(triager.run(queue, stop_rx)));
+            }
+        }
         shared.generation.send_modify(|g| *g += 1);
 
         let stop = tokio::select! {
@@ -139,10 +147,10 @@ pub async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>)
             _ = shutdown.wait_for(|s| *s) => true,
         };
         let _ = stop_tx.send(true);
-        if let Some(task) = task
-            && let Err(error) = task.await
-        {
-            tracing::error!(%error, "engine task failed");
+        for task in tasks {
+            if let Err(error) = task.await {
+                tracing::error!(%error, "engine task failed");
+            }
         }
         if stop {
             break;
@@ -151,8 +159,15 @@ pub async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>)
     }
 }
 
+/// What a successful start hands to the supervisor.
+struct Started {
+    engine: Engine,
+    /// The triage worker and its queue, when AI triage runs automatically.
+    triage: Option<(Arc<Triager>, mpsc::Receiver<serde_json::Value>)>,
+}
+
 /// Builds the engine from disk and publishes the resulting status.
-async fn start(shared: &Shared) -> Option<Engine> {
+async fn start(shared: &Shared) -> Option<Started> {
     if !shared.config_path.exists() {
         let template = Config::template(&shared.data_dir);
         seed_rules(&template.engine.rules_dir);
@@ -164,8 +179,8 @@ async fn start(shared: &Shared) -> Option<Engine> {
         return None;
     }
     match build(shared) {
-        Ok((engine, live)) => {
-            let rules_enabled = engine.rule_count();
+        Ok((started, live)) => {
+            let rules_enabled = started.engine.rule_count();
             let stale = (live.config.engine.tick * 10).max(Duration::from_secs(600));
             shared.stale_after_secs.store(
                 i64::try_from(stale.as_secs()).unwrap_or(i64::MAX),
@@ -181,7 +196,7 @@ async fn start(shared: &Shared) -> Option<Engine> {
                     Some(live),
                 )
                 .await;
-            Some(engine)
+            Some(started)
         }
         Err((message, live)) => {
             tracing::error!(error = %message, "engine not started");
@@ -197,7 +212,7 @@ type BuildFailure = (String, Option<Box<Live>>);
 
 /// Builds the engine. On failure, still returns the parts that could be built, so that
 /// the interface can test queries even when, say, a rule file is broken.
-fn build(shared: &Shared) -> Result<(Engine, Live), BuildFailure> {
+fn build(shared: &Shared) -> Result<(Started, Live), BuildFailure> {
     let fail = |e: &dyn std::fmt::Display| (e.to_string(), None);
     let config = Config::load(&shared.config_path).map_err(|e| fail(&e))?;
     let key = config.clm.resolve_api_key().map_err(|e| fail(&e))?;
@@ -209,10 +224,12 @@ fn build(shared: &Shared) -> Result<(Engine, Live), BuildFailure> {
             config.storage.path.display()
         ))
     })?;
-    let live = Live {
+    let mut live = Live {
         config,
         client,
         store,
+        ai: AiStatus::Disabled,
+        triager: None,
     };
 
     seed_rules(&live.config.engine.rules_dir);
@@ -224,7 +241,23 @@ fn build(shared: &Shared) -> Result<(Engine, Live), BuildFailure> {
         Ok(sinks) => sinks,
         Err(e) => return Err((e.to_string(), Some(Box::new(live)))),
     };
-    let engine = Engine::new(
+    // An unusable AI setup is reported but never stops detection.
+    let ai = live.config.ai.clone().filter(|ai| ai.enabled);
+    let triager = ai.as_ref().map(|ai| {
+        ai.resolve_api_key()
+            .map_err(|e| e.to_string())
+            .and_then(|key| {
+                Triager::new(
+                    ai,
+                    &key,
+                    live.store.clone(),
+                    &rules,
+                    Arc::clone(&shared.metrics),
+                )
+                .map_err(|e| e.to_string())
+            })
+    });
+    let mut engine = Engine::new(
         live.client.clone(),
         live.store.clone(),
         rules,
@@ -233,7 +266,26 @@ fn build(shared: &Shared) -> Result<(Engine, Live), BuildFailure> {
         sinks,
         Arc::clone(&shared.metrics),
     );
-    Ok((engine, live))
+    let mut triage = None;
+    match (ai, triager) {
+        (Some(ai), Some(Ok(triager))) => {
+            let triager = Arc::new(triager);
+            tracing::info!(provider = ai.provider.as_str(), model = %ai.model, "AI triage enabled");
+            if ai.auto_triage {
+                let (queue, rx) = Triager::queue(&ai, Arc::clone(&shared.metrics));
+                engine = engine.with_triage(queue);
+                triage = Some((Arc::clone(&triager), rx));
+            }
+            live.ai = AiStatus::ready(&ai);
+            live.triager = Some(triager);
+        }
+        (_, Some(Err(message))) => {
+            tracing::error!(error = %message, "AI triage unavailable; detection continues without it");
+            live.ai = AiStatus::Error { message };
+        }
+        _ => {}
+    }
+    Ok((Started { engine, triage }, live))
 }
 
 fn seed_rules(dir: &Path) {

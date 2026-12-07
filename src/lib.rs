@@ -8,6 +8,7 @@
 //!
 //! See `docs/ARCHITECTURE.md` for the overall design.
 
+pub mod ai;
 pub mod clm;
 pub mod config;
 pub mod detect;
