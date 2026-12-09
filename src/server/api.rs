@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::AppState;
-use crate::ai::{AiClient, AiError, AiStatus, ModelInfo};
+use crate::ai::{
+    AiClient, AiError, AiStatus, Analyst, CallPurpose, CallTrigger, LogReview, MAX_REVIEW_DOCS,
+    ModelInfo, ReviewRequest, journal_entry, record,
+};
 use crate::clm::ClmClient;
 use crate::clm::model::{Aggregation, AggregationType, SearchRequest};
 use crate::config::{
@@ -31,7 +34,7 @@ use crate::metrics::Metrics;
 use crate::rulebook::{RuleEntry, Rulebook, RulebookError};
 use crate::rules::Rule;
 use crate::runtime::{EngineStatus, Live, Shared};
-use crate::store::{DayCount, RuleActivity};
+use crate::store::{AiCallRecord, AiCallTotals, DayCount, RuleActivity};
 use crate::timeutil::{align_down, now_secs, secs};
 
 const MAX_SECRET_LEN: usize = 4096;
@@ -929,8 +932,23 @@ pub(super) async fn ai_models(
     };
     let client = AiClient::new(&cfg, &key).map_err(|e| ApiError::invalid(e.to_string()))?;
     let started = Instant::now();
+    let started_at = now_secs();
     let result = client.list_models().await;
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if let Some(live) = shared.live().await {
+        let mut entry = journal_entry(
+            &client,
+            CallPurpose::ModelList,
+            CallTrigger::Manual,
+            (started_at, started),
+            0,
+            result.as_ref().map(|_| crate::ai::Usage::default()),
+        );
+        // Listing involves no model and no reasoning.
+        entry.model.clear();
+        entry.effort.clear();
+        record(&live.store, entry).await;
+    }
     Ok(Json(match result {
         Ok(models) => ModelsView {
             ok: true,
@@ -952,6 +970,32 @@ pub(super) struct TriageView {
     triage: crate::ai::Triage,
 }
 
+/// The analyst, or why there is none.
+fn require_analyst(live: &Live) -> Result<Arc<Analyst>, ApiError> {
+    live.analyst.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            match &live.ai {
+                AiStatus::Error { message } => format!("AI is unavailable: {message}"),
+                _ => "AI is not enabled (see Settings)".to_owned(),
+            },
+        )
+    })
+}
+
+/// Maps an AI failure to an HTTP error.
+fn ai_error(context: &str, e: &AiError) -> ApiError {
+    match e {
+        AiError::Budget(_) => ApiError::new(StatusCode::TOO_MANY_REQUESTS, e.to_string()),
+        AiError::Config(_) => ApiError::new(StatusCode::CONFLICT, e.to_string()),
+        AiError::Store(_) => ApiError::internal(context, e),
+        _ => {
+            tracing::warn!(error = %e, "{context}");
+            ApiError::new(StatusCode::BAD_GATEWAY, e.to_string())
+        }
+    }
+}
+
 /// Triages one finding now, with the configured provider.
 pub(super) async fn triage_finding(
     State(state): State<AppState>,
@@ -964,30 +1008,148 @@ pub(super) async fn triage_finding(
         return Err(ApiError::invalid("invalid finding id"));
     }
     let live = state.shared.live().await.ok_or_else(ApiError::not_ready)?;
-    let triager = live.triager.clone().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::CONFLICT,
-            match &live.ai {
-                AiStatus::Error { message } => format!("AI triage is unavailable: {message}"),
-                _ => "AI triage is not enabled (see Settings)".to_owned(),
-            },
-        )
-    })?;
+    let analyst = require_analyst(&live)?;
     let finding = live
         .store
         .finding(&fingerprint)
         .await
         .map_err(|e| ApiError::internal("cannot read the finding", &e))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such finding"))?;
-    match triager.triage(&finding).await {
-        Ok(triage) => Ok(Json(TriageView { triage })),
-        Err(e @ AiError::Budget(_)) => {
-            Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, e.to_string()))
-        }
-        Err(e @ AiError::Store(_)) => Err(ApiError::internal("cannot store the triage", &e)),
-        Err(e) => {
-            tracing::warn!(%fingerprint, error = %e, "on-demand AI triage failed");
-            Err(ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))
-        }
+    analyst
+        .triage(&finding, CallTrigger::Manual)
+        .await
+        .map(|triage| Json(TriageView { triage }))
+        .map_err(|e| ai_error("on-demand AI triage failed", &e))
+}
+
+/// Shortest and longest window a log review may cover.
+const MIN_REVIEW_WINDOW_SECS: i64 = 300;
+const MAX_REVIEW_WINDOW_SECS: i64 = 7 * 86_400;
+const DEFAULT_REVIEW_DOCS: u32 = 500;
+const MAX_REVIEW_QUERY_CHARS: usize = 2000;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewInput {
+    query: String,
+    /// How far back to read, like `1h` (5 minutes to 7 days).
+    window: String,
+    #[serde(default)]
+    max_docs: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ReviewView {
+    review: LogReview,
+}
+
+/// Reviews recent logs with the configured provider.
+pub(super) async fn create_review(
+    State(state): State<AppState>,
+    Json(input): Json<ReviewInput>,
+) -> ApiResult<ReviewView> {
+    let query = input.query.trim().to_owned();
+    if query.is_empty()
+        || query.chars().count() > MAX_REVIEW_QUERY_CHARS
+        || query.chars().any(char::is_control)
+    {
+        return Err(ApiError::invalid(format!(
+            "the query must be one line of 1 to {MAX_REVIEW_QUERY_CHARS} characters"
+        )));
     }
+    let window = crate::duration::parse(input.window.trim())
+        .map(secs)
+        .map_err(|e| ApiError::invalid(format!("invalid window: {e}")))?;
+    if !(MIN_REVIEW_WINDOW_SECS..=MAX_REVIEW_WINDOW_SECS).contains(&window) {
+        return Err(ApiError::invalid(
+            "the window must be between 5 minutes and 7 days",
+        ));
+    }
+    let max_docs = input.max_docs.unwrap_or(DEFAULT_REVIEW_DOCS);
+    if max_docs == 0 || max_docs as usize > MAX_REVIEW_DOCS {
+        return Err(ApiError::invalid(format!(
+            "max_docs must be between 1 and {MAX_REVIEW_DOCS}"
+        )));
+    }
+    let live = require_live(&state.shared).await?;
+    let analyst = require_analyst(&live)?;
+    let end = now_secs() - secs(live.config.engine.ingestion_delay);
+    let request = ReviewRequest {
+        query,
+        window_start: end - window,
+        window_end: end,
+        max_docs: max_docs as usize,
+    };
+    analyst
+        .review_logs(&live.client, &request)
+        .await
+        .map(|review| Json(ReviewView { review }))
+        .map_err(|e| ai_error("AI log review failed", &e))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ListQuery {
+    days: Option<u32>,
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ReviewsView {
+    reviews: Vec<Value>,
+}
+
+/// Latest log reviews.
+pub(super) async fn list_reviews(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> ApiResult<ReviewsView> {
+    let Some(live) = state.shared.live().await else {
+        return Ok(Json(ReviewsView {
+            reviews: Vec::new(),
+        }));
+    };
+    let reviews = live
+        .store
+        .log_reviews(query.limit.unwrap_or(20).clamp(1, 200))
+        .await
+        .map_err(|e| ApiError::internal("cannot read the log reviews", &e))?;
+    Ok(Json(ReviewsView { reviews }))
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct CallsView {
+    calls: Vec<AiCallRecord>,
+    totals: AiCallTotals,
+    last_hour: AiCallTotals,
+    /// `ai.max_per_hour`, when AI is configured.
+    max_per_hour: Option<u32>,
+    since: i64,
+}
+
+/// Journal of the AI calls.
+pub(super) async fn list_calls(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> ApiResult<CallsView> {
+    let days = i64::from(query.days.unwrap_or(30).clamp(1, 365));
+    let limit = query.limit.unwrap_or(500).clamp(1, 2000);
+    let now = now_secs();
+    let since = align_down(now, 86_400) - (days - 1) * 86_400;
+    let Some(live) = state.shared.live().await else {
+        return Ok(Json(CallsView {
+            calls: Vec::new(),
+            totals: AiCallTotals::default(),
+            last_hour: AiCallTotals::default(),
+            max_per_hour: None,
+            since,
+        }));
+    };
+    let err = |e: crate::store::StoreError| ApiError::internal("cannot read the AI journal", &e);
+    Ok(Json(CallsView {
+        calls: live.store.ai_calls(limit, since).await.map_err(err)?,
+        totals: live.store.ai_call_totals(since).await.map_err(err)?,
+        last_hour: live.store.ai_call_totals(now - 3600).await.map_err(err)?,
+        max_per_hour: live.config.ai.as_ref().map(|ai| ai.max_per_hour),
+        since,
+    }))
 }

@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
 
-use crate::ai::{AiStatus, Triager};
+use crate::ai::{AiStatus, Analyst};
 use crate::clm::ClmClient;
 use crate::config::Config;
 use crate::engine::Engine;
@@ -48,8 +48,8 @@ pub struct Live {
     pub client: ClmClient,
     pub store: Store,
     pub ai: AiStatus,
-    /// Set when `ai` is ready: serves on-demand triage from the interface.
-    pub triager: Option<Arc<Triager>>,
+    /// Set when `ai` is ready: serves on-demand triage and log reviews.
+    pub analyst: Option<Arc<Analyst>>,
 }
 
 /// State shared between the supervisor and the HTTP server.
@@ -136,8 +136,8 @@ pub async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>)
         let mut tasks = Vec::new();
         if let Some(started) = start(&shared).await {
             tasks.push(tokio::spawn(Arc::new(started.engine).run(stop_rx.clone())));
-            if let Some((triager, queue)) = started.triage {
-                tasks.push(tokio::spawn(triager.run(queue, stop_rx)));
+            if let Some((analyst, queue)) = started.triage {
+                tasks.push(tokio::spawn(analyst.run(queue, stop_rx)));
             }
         }
         shared.generation.send_modify(|g| *g += 1);
@@ -163,7 +163,7 @@ pub async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>)
 struct Started {
     engine: Engine,
     /// The triage worker and its queue, when AI triage runs automatically.
-    triage: Option<(Arc<Triager>, mpsc::Receiver<serde_json::Value>)>,
+    triage: Option<(Arc<Analyst>, mpsc::Receiver<serde_json::Value>)>,
 }
 
 /// Builds the engine from disk and publishes the resulting status.
@@ -229,7 +229,7 @@ fn build(shared: &Shared) -> Result<(Started, Live), BuildFailure> {
         client,
         store,
         ai: AiStatus::Disabled,
-        triager: None,
+        analyst: None,
     };
 
     seed_rules(&live.config.engine.rules_dir);
@@ -243,11 +243,11 @@ fn build(shared: &Shared) -> Result<(Started, Live), BuildFailure> {
     };
     // An unusable AI setup is reported but never stops detection.
     let ai = live.config.ai.clone().filter(|ai| ai.enabled);
-    let triager = ai.as_ref().map(|ai| {
+    let analyst = ai.as_ref().map(|ai| {
         ai.resolve_api_key()
             .map_err(|e| e.to_string())
             .and_then(|key| {
-                Triager::new(
+                Analyst::new(
                     ai,
                     &key,
                     live.store.clone(),
@@ -267,17 +267,17 @@ fn build(shared: &Shared) -> Result<(Started, Live), BuildFailure> {
         Arc::clone(&shared.metrics),
     );
     let mut triage = None;
-    match (ai, triager) {
-        (Some(ai), Some(Ok(triager))) => {
-            let triager = Arc::new(triager);
+    match (ai, analyst) {
+        (Some(ai), Some(Ok(analyst))) => {
+            let analyst = Arc::new(analyst);
             tracing::info!(provider = ai.provider.as_str(), model = %ai.model, "AI triage enabled");
             if ai.auto_triage {
-                let (queue, rx) = Triager::queue(&ai, Arc::clone(&shared.metrics));
+                let (queue, rx) = Analyst::queue(&ai, Arc::clone(&shared.metrics));
                 engine = engine.with_triage(queue);
-                triage = Some((Arc::clone(&triager), rx));
+                triage = Some((Arc::clone(&analyst), rx));
             }
             live.ai = AiStatus::ready(&ai);
-            live.triager = Some(triager);
+            live.analyst = Some(analyst);
         }
         (_, Some(Err(message))) => {
             tracing::error!(error = %message, "AI triage unavailable; detection continues without it");

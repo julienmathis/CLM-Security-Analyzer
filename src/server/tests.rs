@@ -382,3 +382,46 @@ async fn triage_is_refused_while_ai_is_disabled() {
     assert_eq!(code, StatusCode::CONFLICT);
     assert!(body["error"].as_str().unwrap().contains("not enabled"));
 }
+
+#[tokio::test]
+async fn log_reviews_need_ai_and_the_journal_starts_empty() {
+    let h = Harness::start().await;
+    h.settled().await;
+    let (code, _) = h
+        .call(
+            reqwest::Method::PUT,
+            "/api/settings",
+            Some(settings("acme", Some("k"))),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+
+    let review =
+        |query: &str, window: &str| Some(serde_json::json!({ "query": query, "window": window }));
+    let (code, body) = h
+        .call(reqwest::Method::POST, "/api/ai/reviews", review("*", "1h"))
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(body["error"].as_str().unwrap().contains("not enabled"));
+    // Input is validated first.
+    let (code, _) = h
+        .call(reqwest::Method::POST, "/api/ai/reviews", review("*", "1m"))
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    let (code, _) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/ai/reviews",
+            review("a\nb", "1h"),
+        )
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (code, body) = h.call(reqwest::Method::GET, "/api/ai/reviews", None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["reviews"], serde_json::json!([]));
+    let (code, body) = h.call(reqwest::Method::GET, "/api/ai/calls", None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["calls"], serde_json::json!([]));
+    assert_eq!(body["totals"]["calls"], 0);
+}

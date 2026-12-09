@@ -1,18 +1,23 @@
 //! AI-assisted triage of findings with a hosted large language model (Anthropic,
 //! `OpenAI` or Mistral).
 //!
-//! Detection stays rule-based. A model only adds an advisory assessment to a finding
-//! that already exists (verdict, confidence, summary, next steps, ATT&CK ids); it never
-//! creates, changes, suppresses or delivers one. Triage runs in its own task, after the
-//! finding was recorded and delivered, under an hourly call budget. See `docs/AI.md`.
+//! Detection stays rule-based. A model only adds advisory assessments: a triage of a
+//! finding that already exists (verdict, confidence, summary, next steps, ATT&CK ids),
+//! or a review of a digest of recent logs. It never creates, changes, suppresses or
+//! delivers a finding. Every call is budgeted and journaled. See `docs/AI.md`.
 
+mod analyst;
 pub mod provider;
+pub mod review;
 pub mod triage;
-mod worker;
 
+pub use analyst::{
+    Analyst, CallPurpose, CallTrigger, MAX_REVIEW_DOCS, ReviewRequest, TriageQueue, journal_entry,
+    record,
+};
 pub use provider::{AiClient, ModelInfo, Usage};
+pub use review::{Assessment, LogReview};
 pub use triage::{Triage, Verdict};
-pub use worker::{TriageQueue, Triager};
 
 use serde::Serialize;
 
@@ -24,6 +29,8 @@ use crate::store::StoreError;
 pub enum AiError {
     #[error("invalid AI configuration: {0}")]
     Config(String),
+    #[error("cannot read the logs to review: {0}")]
+    Logs(String),
     #[error("cannot reach the AI provider: {0}")]
     Transport(String),
     #[error("the AI provider rejected the API key (HTTP {0}): check the key and its permissions")]
