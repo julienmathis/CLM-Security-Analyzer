@@ -20,6 +20,14 @@ pub const DEFAULT_RULES: &[(&str, &str)] = &[
     ),
     ("20-web.toml", include_str!("../rules/20-web.toml")),
     (
+        "40-sigma-web.toml",
+        include_str!("../rules/40-sigma-web.toml"),
+    ),
+    (
+        "41-sigma-linux.toml",
+        include_str!("../rules/41-sigma-linux.toml"),
+    ),
+    (
         "90-platform.toml",
         include_str!("../rules/90-platform.toml"),
     ),

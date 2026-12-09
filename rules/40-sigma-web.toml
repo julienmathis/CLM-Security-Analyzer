@@ -1,0 +1,277 @@
+# Web detection rules ported from SigmaHQ (https://github.com/SigmaHQ/sigma).
+#
+# Upstream commit: 06c6890432a01ba6112b448642308ac0e52696d9 (master, 2026-12-08).
+# These rules are derived from Sigma rules and are licensed under the Detection Rule
+# License (DRL) 1.1: https://github.com/SigmaHQ/Detection-Rule-License
+# Each rule keeps its upstream id, title, authors and pinned path in `description`
+# (kept by the web UI, unlike comments), and its authors in `tags` (copied into every
+# finding, as DRL 1.1 requires for "messages based on matches").
+#
+# Data assumptions (see docs/RULES.md, "Rules ported from Sigma"):
+# - Access log lines keep the raw request line in `body.message` (text field, default
+#   tokenizer: split on non-alphanumerics, lowercased, no positions). Sigma `keywords` and
+#   `contains` values are mapped to single tokens of that field. Note that URL encoding
+#   glues the hex digits to the next word: `%3Cscript` is the token `3cscript`,
+#   `%20select` is `20select`.
+# - `attributes.method`, `attributes.status`, `attributes.path`, `attributes.remote_addr`
+#   are keyword fields. `attributes.method:*` restricts a rule to access logs (Sigma
+#   `logsource: category: webserver`).
+# - Wildcards work on keyword fields, leading ones included (`attributes.path:*abc*`):
+#   checked on a live CLM tenant on 2026-12-09.
+
+[[rule]]
+id = "web.exploit.log4shell"
+title = "Log4Shell (CVE-2021-44228) JNDI lookup string in a web request"
+description = """\
+JNDI lookup strings used to exploit Log4j CVE-2021-44228 anywhere in an access log line \
+(URL, user agent or referer when the raw line is logged). Needs the raw access log line in \
+body.message and attributes.method, attributes.remote_addr. \
+Approximation: phrases reduced to tokens (jndi plus a protocol or lookup name, or URL-encoded \
+forms such as 7bjndi); obfuscations made only of one-letter lookups (${::-j}${::-n}...) are \
+not covered; Nessus filter reduced to the token nessus. \
+Source: Sigma rule 'Log4j RCE CVE-2021-44228 Generic' (id 5ea8faa8-db8b-45be-89b0-151b84c82702) \
+by Florian Roth (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules-emerging-threats/2021/Exploits/CVE-2021-44228/web_cve_2021_44228_log4j.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language; also covers the field-specific variant \
+9be472ed-893c-4ec0-94da-312d2765f654 (same patterns, same author)."""
+query = 'attributes.method:* AND ((body.message:jndi AND (body.message:ldap OR body.message:ldaps OR body.message:rmi OR body.message:dns OR body.message:nis OR body.message:nds OR body.message:corba OR body.message:iiop OR body.message:lower OR body.message:upper)) OR body.message:7bjndi OR body.message:257bjndi OR body.message:25257bjndi OR body.message:jhtqbmrp OR (body.message:ndi AND (body.message:lower OR body.message:upper OR body.message:env)) OR (body.message:reference AND body.message:class AND body.message:name AND body.message:foo)) AND NOT body.message:nessus'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "high"
+suppress_for = "1h"
+tags = ["attack.initial_access", "attack.t1190", "cve.2021-44228", "sigma", "sigma.id=5ea8faa8-db8b-45be-89b0-151b84c82702", "sigma.author=Florian Roth (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "web.exploit.java_payload"
+title = "Java / OGNL payload strings in a web request"
+description = """\
+Java expression and OGNL payloads (Confluence CVE-2022-26134, CVE-2021-26084 and similar) in \
+an access log line. Needs the raw access log line in body.message and attributes.method, \
+attributes.remote_addr. \
+Approximation: kept the specific tokens (40java, u0022java, getruntime+exec, the encoded \
+%24%7B%28%23a%3D sequence); %2F%24%7B%23 reduced to the tokens 2f, 24, 7b (broader); \
+dropped '${(#a=@', '${@java', '/${#' and 'new+java.' (no specific token). \
+Source: Sigma rule 'Java Payload Strings' (id 583aa0a2-30b1-4d62-8bf3-ab73689efe6c) by \
+frack113, Harjot Singh, "@cyb3rjy0t" (update), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/web/webserver_generic/web_java_payload_in_access_logs.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = 'attributes.method:* AND (body.message:40java OR body.message:u0022java OR (body.message:getruntime AND body.message:exec) OR (body.message:24 AND body.message:7b AND body.message:28 AND body.message:23a AND body.message:3d) OR (body.message:2f AND body.message:24 AND body.message:7b))'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "high"
+suppress_for = "1h"
+tags = ["attack.initial_access", "attack.t1190", "cve.2022-26134", "cve.2021-26084", "sigma", "sigma.id=583aa0a2-30b1-4d62-8bf3-ab73689efe6c", "sigma.author=frack113", "sigma.author=Harjot Singh", "sigma.author=\"@cyb3rjy0t\" (update)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "web.injection.sql"
+title = "SQL injection strings in a GET request"
+description = """\
+SQL injection keywords in a GET request that did not return 404. Needs the raw access log \
+line in body.message and attributes.method, attributes.status, attributes.remote_addr. \
+Approximation: phrases become unordered token sets (union+select, information+schema+tables, \
+group+concat...), so a search for the words 'union' and 'select' also matches; URL-encoded \
+spaces are matched as 20select / 20database / 20version; dropped 'order by', 'or 1=1#', \
+''1'='1', '@@version' and '=select ' alone (no specific token, too noisy). \
+Source: Sigma rule 'SQL Injection Strings In URI' (id 5513deaf-f49a-46c2-a6c8-3f111b5cb453) by \
+Saw Win Naung, Nasreddine Bencherchali (Nextron Systems), Thurein Oo (Yoma Bank), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/web/webserver_generic/web_sql_injection_in_access_logs.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = 'attributes.method:GET AND NOT attributes.status:404 AND ((body.message:union AND (body.message:select OR body.message:20select)) OR (body.message:information AND body.message:schema AND body.message:tables) OR (body.message:table AND body.message:schema) OR (body.message:group AND body.message:concat) OR (body.message:concat AND body.message:ws) OR (body.message:json AND body.message:arrayagg) OR body.message:selectchar OR body.message:28sleep OR (body.message:select AND (body.message:database OR body.message:version OR body.message:20database OR body.message:20version)) OR (body.message:innodb AND body.message:table AND body.message:stats) OR (body.message:271 AND body.message:27 AND body.message:3d))'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "high"
+suppress_for = "1h"
+tags = ["attack.initial_access", "attack.t1190", "sigma", "sigma.id=5513deaf-f49a-46c2-a6c8-3f111b5cb453", "sigma.author=Saw Win Naung", "sigma.author=Nasreddine Bencherchali (Nextron Systems)", "sigma.author=Thurein Oo (Yoma Bank)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "web.injection.xss"
+title = "Cross-site scripting strings in a GET request"
+description = """\
+XSS payload strings in a GET request that did not return 404. Needs the raw access log line \
+in body.message and attributes.method, attributes.status, attributes.remote_addr. \
+Approximation: kept URL-encoded tags (3cscript, 253cscript, 3ciframe, 3csvg), event handlers \
+(onerror, onload, onresize, onmouseover, also glued to an encoded space: 20onerror...), \
+document+cookie/domain and javascript+alert; dropped the raw '<script>', '<iframe ', '<svg ' \
+and '${alert' forms (tokens script, iframe, svg, alert are too common in normal URLs). \
+Source: Sigma rule 'Cross Site Scripting Strings' (id 65354b83-a2ea-4ea6-8414-3ab38be0d409) by \
+Saw Win Naung, Nasreddine Bencherchali, \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/web/webserver_generic/web_xss_in_access_logs.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = 'attributes.method:GET AND NOT attributes.status:404 AND (body.message:3cscript OR body.message:253cscript OR body.message:3ciframe OR body.message:3csvg OR body.message:onerror OR body.message:20onerror OR body.message:onresize OR body.message:20onresize OR body.message:onload OR body.message:20onload OR body.message:onmouseover OR body.message:20onmouseover OR body.message:3aalert OR (body.message:document AND (body.message:cookie OR body.message:domain)) OR (body.message:javascript AND body.message:alert))'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "high"
+suppress_for = "1h"
+tags = ["attack.initial_access", "attack.t1189", "sigma", "sigma.id=65354b83-a2ea-4ea6-8414-3ab38be0d409", "sigma.author=Saw Win Naung", "sigma.author=Nasreddine Bencherchali"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "web.injection.ssti"
+title = "Server-side template injection class names in a GET request"
+description = """\
+Java template-injection gadgets (freemarker Execute, ScriptEngineManager, commons-io \
+IOUtils) in a GET request that did not return 404. Needs the raw access log line in \
+body.message and attributes.method, attributes.status, attributes.remote_addr. \
+Approximation: PARTIAL port - only the three class-name patterns are kept; the \
+punctuation-only patterns ('={{', '=${', '=<%=', '=@(' and their encoded forms) have no \
+alphanumeric token and cannot be expressed on a tokenised field. \
+Source: Sigma rule 'Server Side Template Injection Strings' (id ada3bc4f-f0fd-42b9-ba91-e105e8af7342) \
+by Nasreddine Bencherchali (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/web/webserver_generic/web_ssti_in_access_logs.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language, subset of the patterns."""
+query = 'attributes.method:GET AND NOT attributes.status:404 AND ((body.message:freemarker AND body.message:template AND body.message:utility AND body.message:execute) OR body.message:scriptenginemanager OR body.message:ioutils)'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "high"
+suppress_for = "1h"
+tags = ["attack.stealth", "attack.t1221", "sigma", "sigma.id=ada3bc4f-f0fd-42b9-ba91-e105e8af7342", "sigma.author=Nasreddine Bencherchali (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "web.traversal.encoded"
+title = "Double-encoded or overlong-UTF-8 path traversal to /etc/"
+description = """\
+Path traversal to /etc/ using double URL encoding (%252f, %252e) or overlong UTF-8 \
+(%c0%af). Needs the raw access log line in body.message and attributes.method, \
+attributes.remote_addr. \
+Approximation: PARTIAL port - covers the three encoded patterns exactly (tokens 252fetc, \
+afetc); the plain '../' patterns have no token and are in web.traversal.plain (wildcards on attributes.path). Also matches the referer when it is in the raw line. \
+Source: Sigma rule 'Path Traversal Exploitation Attempts' (id 7745c2ea-24a5-4290-b680-04359cb84b35) \
+by Subhash Popuri (@pbssubhash), Florian Roth (Nextron Systems), Thurein Oo, Nasreddine Bencherchali (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/web/webserver_generic/web_path_traversal_exploitation_attempt.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language, encoded patterns only."""
+query = 'attributes.method:* AND (body.message:252fetc OR body.message:afetc)'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "medium"
+suppress_for = "1h"
+tags = ["attack.initial_access", "attack.t1190", "sigma", "sigma.id=7745c2ea-24a5-4290-b680-04359cb84b35", "sigma.author=Subhash Popuri (@pbssubhash)", "sigma.author=Florian Roth (Nextron Systems)", "sigma.author=Thurein Oo", "sigma.author=Nasreddine Bencherchali (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "web.traversal.plain"
+title = "Path traversal (../../../) to /etc/, windows/ or lib/password"
+description = """\
+Plain '../' path traversal in the request path. Needs attributes.path (keyword) and \
+attributes.remote_addr. \
+Approximation: uses infix wildcards on a keyword field (attributes.path:*../../../etc/*), \
+accepted by CLM. Keyword matching is case-sensitive (Sigma 'contains' is not), and depends \
+on attributes.path holding the path as sent (not normalised or decoded). \
+Source: Sigma rule 'Path Traversal Exploitation Attempts' (id 7745c2ea-24a5-4290-b680-04359cb84b35) \
+by Subhash Popuri (@pbssubhash), Florian Roth (Nextron Systems), Thurein Oo, Nasreddine Bencherchali (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/web/webserver_generic/web_path_traversal_exploitation_attempt.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language, plain patterns only."""
+query = 'attributes.path:*../../../etc/* OR attributes.path:*../../../../windows/* OR attributes.path:*../../../../../lib/password*'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "medium"
+suppress_for = "1h"
+tags = ["attack.initial_access", "attack.t1190", "sigma", "sigma.id=7745c2ea-24a5-4290-b680-04359cb84b35", "sigma.author=Subhash Popuri (@pbssubhash)", "sigma.author=Florian Roth (Nextron Systems)", "sigma.author=Thurein Oo", "sigma.author=Nasreddine Bencherchali (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "web.webshell.windows_commands"
+title = "Webshell command strings in a GET request"
+description = """\
+OS commands typical of webshell use (whoami, net user, cmd /c, powershell, certutil, nltest...) \
+in a GET request. Needs the raw access log line in body.message and attributes.method, \
+attributes.remote_addr. \
+Approximation: Sigma anchors each command on '=' (a parameter value); tokens lose the anchor, \
+so a path such as /blog/powershell-tips also matches; dropped '=ssh', '=python', '=python3', \
+'=wget', '=curl' and '=net+user' (too common as plain words). \
+Source: Sigma rule 'Windows Webshell Strings' (id 7ff9db12-1b94-4a79-ba68-a2402c5d6729) by \
+Florian Roth (Nextron Systems), Nasreddine Bencherchali (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/web/webserver_generic/web_win_webshells_in_access_logs.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language, subset of the patterns."""
+query = 'attributes.method:GET AND (body.message:whoami OR body.message:20user OR body.message:2buser OR body.message:tasklist OR body.message:wmic OR body.message:ipconfig OR body.message:certutil OR body.message:dsquery OR body.message:nltest OR body.message:powershell OR (body.message:cmd AND (body.message:c OR body.message:k OR body.message:r)) OR (body.message:copy AND body.message:5c))'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "high"
+suppress_for = "1h"
+tags = ["attack.persistence", "attack.t1505.003", "sigma", "sigma.id=7ff9db12-1b94-4a79-ba68-a2402c5d6729", "sigma.author=Florian Roth (Nextron Systems)", "sigma.author=Nasreddine Bencherchali (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "web.exploit.apache_cve_2021_41773"
+title = "Apache 2.4.49 path traversal (CVE-2021-41773) answered 200/301"
+description = """\
+Encoded dot-segment traversal under /cgi-bin/ or /icons/ that the server answered with 200 \
+or 301. Needs the raw access log line in body.message and attributes.status, \
+attributes.remote_addr. \
+Approximation: '/cgi-bin/.%2e/' becomes the tokens cgi+bin+2e (order lost); the \
+'%%32%65' and '%%%25%33' forms become 32+65 and 25+33. \
+Source: Sigma rule 'CVE-2021-41773 Exploitation Attempt' (id 3007fec6-e761-4319-91af-e32e20ac43f5) \
+by daffainfo, Florian Roth, \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules-emerging-threats/2021/Exploits/CVE-2021-41773/web_cve_2021_41773_apache_path_traversal.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = '(attributes.status:200 OR attributes.status:301) AND (body.message:icons OR (body.message:cgi AND body.message:bin)) AND (body.message:2e OR (body.message:32 AND body.message:65) OR (body.message:25 AND body.message:33))'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "high"
+suppress_for = "1h"
+tags = ["attack.initial_access", "attack.t1190", "cve.2021-41773", "sigma", "sigma.id=3007fec6-e761-4319-91af-e32e20ac43f5", "sigma.author=daffainfo", "sigma.author=Florian Roth"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "web.exploit.grafana_cve_2021_43798"
+title = "Grafana plugin path traversal (CVE-2021-43798) answered 200"
+description = """\
+Successful Grafana path traversal through /public/plugins/<id>/../../../../../../../. Needs \
+attributes.path (keyword), attributes.status, attributes.remote_addr. \
+Approximation: the list of 52 built-in plugin ids is replaced by the prefix \
+/public/plugins/ (any plugin id, broader); uses a prefix and an infix wildcard on a keyword \
+field, accepted by CLM. \
+Source: Sigma rule 'Grafana Path Traversal Exploitation CVE-2021-43798' (id 7b72b328-5708-414f-9a2a-6a6867c26e16) \
+by Florian Roth (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules-emerging-threats/2021/Exploits/CVE-2021-43798/web_cve_2021_43798_grafana.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language, plugin list generalised."""
+query = 'attributes.status:200 AND attributes.path:/public/plugins/* AND attributes.path:*/../../../../../../../*'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "critical"
+suppress_for = "1h"
+tags = ["attack.initial_access", "attack.t1190", "cve.2021-43798", "sigma", "sigma.id=7b72b328-5708-414f-9a2a-6a6867c26e16", "sigma.author=Florian Roth (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1

@@ -1,0 +1,337 @@
+# Linux / syslog detection rules ported from SigmaHQ (https://github.com/SigmaHQ/sigma).
+#
+# Upstream commit: 06c6890432a01ba6112b448642308ac0e52696d9 (master, 2026-12-08).
+# These rules are derived from Sigma rules and are licensed under the Detection Rule
+# License (DRL) 1.1: https://github.com/SigmaHQ/Detection-Rule-License
+# Each rule keeps its upstream id, title, authors and pinned path in `description`
+# (kept by the web UI, unlike comments), and its authors in `tags` (copied into every
+# finding, as DRL 1.1 requires for "messages based on matches").
+#
+# Data assumptions (see docs/RULES.md, "Rules ported from Sigma"): syslog-style logs only carry the free text in
+# `body.message` (default tokenizer: split on non-alphanumerics, `_` included, lowercased,
+# no positions), plus `resource_attributes.host.name`, `service_name` and
+# `attributes.process.name`. Sigma phrases become AND-ed single tokens: word order and
+# adjacency are lost. Several rules (shell commands, history, syslog removal) only see
+# what reaches syslog: typically sudo's `COMMAND=` lines, or a command logger such as
+# snoopy or auditd forwarded to syslog.
+
+[[rule]]
+id = "auth.ssh.suspicious_error"
+title = "Suspicious OpenSSH daemon error (possible exploitation attempt)"
+description = """\
+sshd errors that point to malformed or hostile protocol input (bad key types, corrupted MAC, \
+crc32 compensation attack, libcrypto errors...). Needs attributes.process.name (sshd, or \
+sshd-session / sshd-auth on OpenSSH 9.8+) and resource_attributes.host.name. \
+Approximation: each phrase becomes its distinctive words AND-ed; 'unknown or unsupported key \
+type' is reduced to unsupported+key+type. \
+Source: Sigma rule 'Suspicious OpenSSH Daemon Error' (id e76b413a-83d0-4b94-8e4c-85db4a5b8bdc) \
+by Florian Roth (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/sshd/lnx_sshd_susp_ssh.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = '(attributes.process.name:sshd OR attributes.process.name:"sshd-session" OR attributes.process.name:"sshd-auth") AND ((body.message:unexpected AND body.message:internal AND body.message:error) OR (body.message:unsupported AND body.message:key AND body.message:type) OR (body.message:invalid AND body.message:certificate AND body.message:signing AND body.message:key) OR (body.message:invalid AND body.message:elliptic AND body.message:curve) OR (body.message:incorrect AND body.message:signature) OR (body.message:error AND body.message:libcrypto) OR (body.message:unexpected AND body.message:bytes AND body.message:remain AND body.message:decoding) OR (body.message:fatal AND body.message:buffer AND body.message:get AND body.message:string AND body.message:bad) OR (body.message:crc32 AND body.message:compensation AND body.message:attack) OR (body.message:bad AND body.message:client AND body.message:public AND body.message:dh) OR (body.message:corrupted AND body.message:mac AND body.message:input))'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "medium"
+suppress_for = "1h"
+tags = ["attack.initial_access", "attack.t1190", "sigma", "sigma.id=e76b413a-83d0-4b94-8e4c-85db4a5b8bdc", "sigma.author=Florian Roth (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "account.user.privileged_created"
+title = "User created with UID/GID 0, wheel (10) or sudo (27)"
+description = """\
+useradd 'new user' line with UID=0, GID=0, GID=10 (wheel) or GID=27 (sudo). Needs the \
+useradd line in body.message (auth.log / secure) and resource_attributes.host.name. \
+Approximation: 'GID=0,' becomes the tokens gid and 0 anywhere in the line, so shadow-utils \
+lines ending in 'from=/dev/pts/0' match even for an ordinary user - in practice this fires on \
+most interactive user creations (rare, still worth a look). UID=10/27 also match. \
+Source: Sigma rule 'Privileged User Has Been Created' (id 0ac15ec3-d24f-4246-aa2a-3077bb1cf90e) \
+by Pawel Mazur, \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/lnx_privileged_user_creation.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = 'body.message:new AND body.message:user AND (body.message:uid OR body.message:gid) AND (body.message:0 OR body.message:10 OR body.message:27)'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+suppress_for = "30m"
+tags = ["attack.privilege_escalation", "attack.persistence", "attack.t1136.001", "attack.t1098", "sigma", "sigma.id=0ac15ec3-d24f-4246-aa2a-3077bb1cf90e", "sigma.author=Pawel Mazur"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "persistence.cron.crontab_replaced"
+title = "A crontab was replaced"
+description = """\
+The crontab command logged REPLACE: a user's crontab was installed or edited. Needs \
+attributes.process.name = crontab (Debian cron and RHEL cronie both log under that name) and \
+resource_attributes.host.name. \
+Approximation: Sigma's 'service: cron' log source is expressed as the process name crontab. \
+Expect configuration-management noise (Ansible, Puppet). \
+Source: Sigma rule 'Modifying Crontab' (id af202fd3-7bff-4212-a25a-fb34606cfcbe) by Pawel Mazur, \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/cron/lnx_cron_crontab_file_modification.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = 'attributes.process.name:crontab AND body.message:replace'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "medium"
+suppress_for = "30m"
+tags = ["attack.privilege_escalation", "attack.execution", "attack.persistence", "attack.t1053.003", "sigma", "sigma.id=af202fd3-7bff-4212-a25a-fb34606cfcbe", "sigma.author=Pawel Mazur"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "logs.syslog.removed"
+title = "Command removing or moving /var/log/syslog"
+description = """\
+A logged command (sudo COMMAND=, snoopy...) running rm or mv on /var/log/syslog. Needs the \
+command line in body.message and resource_attributes.host.name. \
+Approximation: tokens rm/mv + var + log + syslog in any order; the redirection forms \
+('> /var/log/syslog') have no command token and are dropped; Sigma's '/syslog.' exclusion \
+(rotated files) cannot be expressed, so 'rm /var/log/syslog.2.gz' also matches. \
+Source: Sigma rule 'Commands to Clear or Remove the Syslog - Builtin' (id e09eb557-96d2-4de9-ba2d-30f712a5afd3) \
+by Max Altgelt (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/lnx_clear_syslog.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = '(body.message:rm OR body.message:mv) AND body.message:var AND body.message:log AND body.message:syslog'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+suppress_for = "30m"
+tags = ["attack.impact", "attack.t1565.001", "sigma", "sigma.id=e09eb557-96d2-4de9-ba2d-30f712a5afd3", "sigma.author=Max Altgelt (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "logs.shell_history.tampering"
+title = "Shell history cleared or disabled"
+description = """\
+Commands that empty, delete, lock or disable bash/zsh history (HISTFILESIZE=0, shred/rm/ \
+truncate/chattr on *sh_history, /dev/null redirection, shopt -ou history). Needs the command \
+line in body.message (sudo COMMAND=, snoopy, auditd via syslog) and \
+resource_attributes.host.name. \
+Approximation: tokens in any order; 'history -c' / 'history -w' dropped (shell builtins, never \
+seen through sudo, and the token c is everywhere); 'echo \"\" >*sh_history' dropped (cannot \
+tell an empty echo from an append). \
+Source: Sigma rule 'Linux Command History Tampering' (id fdc88d25-96fb-4b7c-9633-c0e417fdbd4e) \
+by Patrick Bareiss, \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/lnx_shell_clear_cmd_history.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = '(body.message:histfilesize AND body.message:0) OR (body.message:empty AND body.message:bash AND body.message:history) OR (body.message:shopt AND body.message:history AND (body.message:ou OR body.message:uo)) OR (body.message:history AND (body.message:bash OR body.message:zsh OR body.message:sh) AND (body.message:rm OR body.message:shred OR body.message:truncate OR body.message:chattr OR (body.message:dev AND (body.message:null OR body.message:zero))))'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+suppress_for = "30m"
+tags = ["attack.stealth", "attack.t1070.003", "sigma", "sigma.id=fdc88d25-96fb-4b7c-9633-c0e417fdbd4e", "sigma.author=Patrick Bareiss"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "exec.shell.suspicious_commands"
+title = "Exploit-kit shell commands seen in logs"
+description = """\
+Shell commands typical of exploit code and Linux malware droppers (SimpleHTTPServer, \
+pty.spawn, socat exec/tcp-connect, Metasploit temp files, 'cd /tmp || cd /var/run || cd /mnt', \
+wget then chmod). Needs the command line in body.message and resource_attributes.host.name. \
+Approximation: PARTIAL port - kept patterns with distinctive tokens, in any order; dropped \
+'-m http.server', base64 -d, chmod u+s / +s, nc -l -p, cp /bin/sh, '>>/etc/rc.local' and \
+'echo binary' (tokens too common; rc.local matches systemd's rc-local unit). \
+Source: Sigma rule 'Suspicious Activity in Shell Commands' (id 2aa1440c-9ae9-4d92-84a7-a9e5f5e31695) \
+by Florian Roth (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/lnx_shell_susp_commands.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language, subset of the patterns."""
+query = 'body.message:simplehttpserver OR (body.message:import AND body.message:pty AND body.message:spawn) OR (body.message:socat AND (body.message:exec OR (body.message:tcp AND body.message:connect))) OR body.message:haxhax OR body.message:sploit OR body.message:ysocereal OR (body.message:susefirewall2 AND body.message:stop) OR (body.message:cd AND body.message:tmp AND body.message:run AND body.message:mnt) OR (body.message:wget AND body.message:chmod)'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+suppress_for = "30m"
+tags = ["attack.execution", "attack.t1059.004", "sigma", "sigma.id=2aa1440c-9ae9-4d92-84a7-a9e5f5e31695", "sigma.author=Florian Roth (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "exec.shell.reverse_shell"
+title = "Reverse shell command line seen in logs"
+description = """\
+Reverse-shell one-liners (bash -i >& /dev/tcp, exec 5<>/dev/tcp, nc ... /bin/sh, mknod \
+backpipe, awk /inet/tcp, Perl/Python/Ruby/PowerShell socket snippets, socat pty, xterm \
+-display). Needs the command line in body.message and resource_attributes.host.name. \
+Approximation: tokens in any order; 'nc -e /bin/sh' and '/bin/sh | nc' merged into \
+nc+bin+sh; the PHP/Ruby snippets are reduced to their function names (fdopen, popen+gets). \
+Source: Sigma rule 'Suspicious Reverse Shell Command Line' (id 738d9bcf-6999-4fdb-b4ac-3033037db8ab) \
+by Florian Roth (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/lnx_shell_susp_rev_shells.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = '(body.message:dev AND (body.message:tcp OR body.message:udp) AND ((body.message:i AND (body.message:bash OR body.message:sh)) OR body.message:exec)) OR (body.message:nc AND body.message:bin AND body.message:sh) OR body.message:backpipe OR body.message:lvvp OR (body.message:begin AND body.message:inet AND body.message:tcp) OR body.message:getprotobyname OR (body.message:stdin AND body.message:fdopen) OR (body.message:dup2 AND body.message:fileno) OR body.message:sendback2 OR (body.message:socat AND body.message:pty AND body.message:setsid) OR (body.message:raw AND body.message:tcp AND body.message:listen AND body.message:echo) OR (body.message:mknod AND body.message:tmp AND body.message:p) OR (body.message:popen AND body.message:gets) OR (body.message:xterm AND body.message:display) OR (body.message:bash AND body.message:telnet) OR (body.message:uname AND body.message:id AND body.message:bash AND body.message:i) OR (body.message:while AND body.message:read AND body.message:line AND body.message:5)'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+suppress_for = "30m"
+tags = ["attack.execution", "attack.t1059.004", "sigma", "sigma.id=738d9bcf-6999-4fdb-b4ac-3033037db8ab", "sigma.author=Florian Roth (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "persistence.ldso.preload"
+title = "/etc/ld.so.preload referenced in logs"
+description = """\
+Any log line mentioning /etc/ld.so.preload: written by a command (sudo, snoopy) or reported \
+by the dynamic loader. Needs body.message and resource_attributes.host.name. \
+Approximation: tokens etc+ld+so+preload in any order. \
+Source: Sigma rule 'Code Injection by ld.so Preload' (id 7e3c4651-c347-40c4-b1d4-d48590fdf684) \
+by Christian Burkard (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/lnx_ldso_preload_injection.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = 'body.message:etc AND body.message:ld AND body.message:so AND body.message:preload'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+suppress_for = "30m"
+tags = ["attack.persistence", "attack.privilege_escalation", "attack.execution", "attack.stealth", "attack.t1574.006", "sigma", "sigma.id=7e3c4651-c347-40c4-b1d4-d48590fdf684", "sigma.author=Christian Burkard (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "kernel.ebpf.probe_write_user"
+title = "eBPF program using bpf_probe_write_user"
+description = """\
+Kernel warning emitted when an eBPF program uses the bpf_probe_write_user helper (used by \
+eBPF rootkits to tamper with user memory). Needs the kernel log in body.message and \
+resource_attributes.host.name. \
+Approximation: bpf_probe_write_user is tokenised as bpf+probe+write+user (underscore splits). \
+Source: Sigma rule 'Potential Suspicious BPF Activity - Linux' (id 0fadd880-6af3-4610-b1e5-008dc3a11b8a) \
+by Red Canary (idea), Nasreddine Bencherchali, \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/lnx_potential_susp_ebpf_activity.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = 'body.message:bpf AND body.message:probe AND body.message:write AND body.message:user'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+suppress_for = "30m"
+tags = ["attack.persistence", "attack.stealth", "sigma", "sigma.id=0fadd880-6af3-4610-b1e5-008dc3a11b8a", "sigma.author=Red Canary (idea)", "sigma.author=Nasreddine Bencherchali"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "kernel.memory.overflow_attempt"
+title = "Buffer overflow attempt reported by the system"
+description = """\
+Stack smashing detected by glibc, kernel 'attempt to execute code on stack', or the classic \
+0bin0sh1 shellcode marker. Needs body.message and resource_attributes.host.name. \
+Approximation: phrases become AND-ed tokens; the 100 x 'A' pattern is dropped (it is a \
+substring of longer runs and of base64 data, and tokens only match whole words). \
+Source: Sigma rule 'Buffer Overflow Attempts' (id 18b042f0-2ecd-4b6e-9f8d-aa7a7e7de781) \
+by Florian Roth (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/lnx_buffer_overflows.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = '(body.message:attempt AND body.message:execute AND body.message:code AND body.message:stack) OR body.message:0bin0sh1 OR (body.message:stack AND body.message:smashing AND body.message:detected)'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+suppress_for = "30m"
+tags = ["attack.privilege_escalation", "attack.t1068", "sigma", "sigma.id=18b042f0-2ecd-4b6e-9f8d-aa7a7e7de781", "sigma.author=Florian Roth (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "privesc.pkexec.pwnkit"
+title = "PwnKit (CVE-2021-4034) pkexec suspicious XAUTHORITY message"
+description = """\
+pkexec rejecting a suspicious XAUTHORITY value, the trace left by public PwnKit exploits. \
+Needs body.message, attributes.process.name and resource_attributes.host.name. \
+Approximation: 'pkexec' is matched in the process name or the message; the \
+'[USER=root] [TTY=/dev/pts/0]' condition is dropped (broader: any user and TTY). \
+Source: Sigma rule 'PwnKit Local Privilege Escalation' (id 0506a799-698b-43b4-85a1-ac4c84c720e9) \
+by Sreeman, \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules-emerging-threats/2021/Exploits/CVE-2021-4034/lnx_auth_exploit_cve_2021_4034_pwnkit_lpe.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = '(attributes.process.name:pkexec OR body.message:pkexec) AND body.message:environment AND body.message:variable AND body.message:xauthority AND body.message:suspicious AND body.message:content'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+suppress_for = "30m"
+tags = ["attack.privilege_escalation", "attack.t1548.001", "cve.2021-4034", "sigma", "sigma.id=0506a799-698b-43b4-85a1-ac4c84c720e9", "sigma.author=Sreeman"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "defense.security_tools.stopped"
+title = "Firewall or EDR service stopping"
+description = """\
+iptables, ip6tables, firewalld, Carbon Black (cbdaemon) or CrowdStrike (falcon-sensor) \
+stopping, as logged by init/systemd. Needs body.message and resource_attributes.host.name. \
+Approximation: 'stopping <name>' becomes stopping AND <name>; systemd's 'Stopping \
+firewalld.service' matches. Every host shutdown or package upgrade also fires: correlate \
+with reboots. \
+Source: Sigma rule 'Disabling Security Tools - Builtin' (id 49f5dfc1-f92e-4d34-96fa-feba3f6acf36) \
+by Ömer Günal, Alejandro Ortuno, oscd.community, \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/syslog/lnx_syslog_security_tools_disabling_syslog.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = 'body.message:stopping AND (body.message:iptables OR body.message:ip6tables OR body.message:firewalld OR body.message:cbdaemon OR (body.message:falcon AND body.message:sensor))'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "medium"
+suppress_for = "30m"
+tags = ["attack.defense_impairment", "attack.t1686", "sigma", "sigma.id=49f5dfc1-f92e-4d34-96fa-feba3f6acf36", "sigma.author=Ömer Günal", "sigma.author=Alejandro Ortuno", "sigma.author=oscd.community"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
+
+[[rule]]
+id = "malware.clamav.detection"
+title = "ClamAV found a trojan, hacking tool, webshell or rootkit"
+description = """\
+ClamAV 'FOUND' line for a Trojan, VirTool, Webshell, Rootkit or Htran signature. Needs \
+body.message and resource_attributes.host.name. \
+Approximation: 'Trojan*FOUND' becomes found AND trojan in any order; not restricted to the \
+ClamAV process because its name varies (clamd, clamscan, clamonacc). \
+Source: Sigma rule 'Relevant ClamAV Message' (id 36aa86ca-fd9d-4456-814e-d3b1b8e1e0bb) \
+by Florian Roth (Nextron Systems), \
+https://github.com/SigmaHQ/sigma/blob/06c6890432a01ba6112b448642308ac0e52696d9/rules/linux/builtin/clamav/lnx_clamav_relevant_message.yml \
+- licensed under the Detection Rule License 1.1, https://github.com/SigmaHQ/Detection-Rule-License. \
+Modified: ported to the CLM query language."""
+query = 'body.message:found AND (body.message:trojan OR body.message:virtool OR body.message:webshell OR body.message:rootkit OR body.message:htran)'
+group_by = "resource_attributes.host.name"
+interval = "5m"
+severity = "high"
+suppress_for = "30m"
+tags = ["attack.resource_development", "attack.t1588.001", "sigma", "sigma.id=36aa86ca-fd9d-4456-814e-d3b1b8e1e0bb", "sigma.author=Florian Roth (Nextron Systems)"]
+[rule.detection]
+type = "threshold"
+window = "5m"
+threshold = 1
