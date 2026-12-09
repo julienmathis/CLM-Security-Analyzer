@@ -66,9 +66,10 @@ flowchart LR
         H[/healthz /readyz /metrics/]
         UI[Web interface + /api<br/>server/*] -->|edit files, reload| SV[Supervisor<br/>runtime.rs]
         SV -->|build / restart| S
-        SUP -->|new findings| Q[AI triage worker<br/>ai/*]
-        UI -->|analyse now| Q
-        Q <-->|triage| ST
+        SUP -->|new findings| Q[AI analyst<br/>ai/*]
+        UI -->|triage now, review logs| Q
+        Q <-->|triages, reviews, call journal| ST
+        Q -->|log review: sampled reads| C
     end
     U((Admin)) -->|bearer token| UI
     C -->|HTTPS + X-Api-Key| API[(CLM REST API)]
@@ -84,13 +85,13 @@ flowchart LR
 | `engine` | Scheduling, window planning, checkpointing, suppression, delivery, purge. |
 | `detect` | The four detectors + evidence collection. |
 | `stats` | Pure statistics: median/MAD baseline, seasonal sampling, linear regression. |
-| `store` | SQLite (WAL) state: checkpoints, series, seen values, findings. |
+| `store` | SQLite (WAL) state: checkpoints, series, seen values, findings, AI triages, log reviews and the AI call journal (schema version 3). |
 | `sink` | Finding delivery. stdout carries findings only; operational logs go to stderr. |
 | `server` | Health, readiness, Prometheus metrics; the web interface and its JSON API. |
 | `runtime` | Supervisor: builds the engine from the files on disk, restarts it when the interface changes them; `unconfigured` / `error` / `running` states. |
 | `rulebook` | Rule files edited from the interface: validation of the whole set, atomic rewrites, seeding of the shipped rules. |
 | `fsutil` | Atomic writes with restrictive modes, CSPRNG tokens, constant-time comparison. |
-| `ai` | Optional advisory triage of findings by a hosted LLM: provider clients (Anthropic, `OpenAI`, Mistral), prompt and answer validation, hourly budget, queue worker. See [AI.md](AI.md). |
+| `ai` | Optional, advisory, hosted LLM: triage of findings and on-demand log review (pattern digest). Provider clients (Anthropic, `OpenAI`, Mistral), prompts and answer validation, hourly budget, call journal, queue worker. See [AI.md](AI.md). |
 
 ## Processing model
 
@@ -125,7 +126,8 @@ query, grouping or detection resets its history, so baselines never mix two mean
 A single-page application embedded in the binary (`ui/`, plain JavaScript, no build step,
 no third-party code), served on the same port as the health endpoints. It covers the whole
 setup — CLM connection with a connection test, analysis and delivery settings, rules
-(create, edit, enable, preview over the last 24 h), and findings with their evidence.
+(create, edit, enable, preview over the last 24 h), findings with their evidence, AI log
+review and the AI call history.
 
 - **Files stay the source of truth.** The interface writes `config.toml`, the rule files
   and the secrets in the data directory, then asks the supervisor to rebuild the engine;
@@ -142,8 +144,12 @@ setup — CLM connection with a connection test, analysis and delivery settings,
   controlled: the DOM is built with `textContent` only, never `innerHTML`.
 - No TLS in the binary: published on localhost by default; use a TLS reverse proxy (and
   network restrictions) for remote access.
+- **Any screen, any user** ([ADR 0011](adr/0011-fluid-accessible-interface.md)): sizes
+  are in rem and the root size grows with the viewport (16 px up to 1600 px wide, 20 px
+  at 2560 px); WCAG 2.2 AA is the target (contrast, visible focus, keyboard use,
+  landmarks, dialog focus management, reduced motion and forced colours).
 
-## AI triage
+## AI analysis
 
 Optional, off the detection path ([ADR 0006](adr/0006-advisory-llm-triage-with-hosted-providers.md),
 [AI.md](AI.md)). After a finding is recorded and delivered, the engine offers it to a
@@ -152,6 +158,12 @@ configured provider and stores the validated answer in the `triage` table. The i
 can also triage any finding on demand. Calls share an hourly budget. The model's answer is
 advisory metadata: it is never used to create, suppress or deliver findings. An unusable
 AI configuration is reported in `/api/status` and leaves detection running.
+
+An operator can also ask for a **log review** ([ADR 0009](adr/0009-on-demand-ai-log-review.md)):
+the engine reads up to 1000 lines matching a query, spread over the period, groups them
+into patterns (lines differing only by numbers), and sends the most frequent and the
+rarest patterns. Every call, whatever its outcome, is written to the `ai_calls` journal
+without its content ([ADR 0008](adr/0008-journal-every-ai-call.md)).
 
 ## Deployment
 
@@ -176,13 +188,18 @@ TimescaleDB) becomes relevant for multi-instance / multi-tenant operation.
 - [x] Validate the open points above against a live tenant; adjust the shipped queries
       (2026-12-07, [ADR 0007](adr/0007-rule-queries-follow-the-clm-index.md)).
 - [x] Advisory AI triage with Claude, ChatGPT or Mistral ([ADR 0006](adr/0006-advisory-llm-triage-with-hosted-providers.md)).
+- [x] AI log review and call journal ([ADR 0008](adr/0008-journal-every-ai-call.md),
+      [ADR 0009](adr/0009-on-demand-ai-log-review.md)); first runs on the live tenant
+      on 2026-12-09 with Claude Haiku 5.5.
+- [x] 23 rules ported from Sigma by hand ([ADR 0010](adr/0010-port-sigma-rules-under-drl.md)).
+- [x] Interface for large screens and accessibility ([ADR 0011](adr/0011-fluid-accessible-interface.md)).
 - [ ] Rule tests: replay fixtures (recorded API responses) per shipped rule.
 
 ### Phase 2 — coverage and context
 
-- **Sigma import**: translate SigmaHQ rules (Linux, web, cloud) into our rule format —
-  Sigma's Lucene-like conditions map well onto Quickwit syntax; field names are mapped
-  through a configurable table (Sigma taxonomy → OTel attributes).
+- **Sigma import**: a first selection is ported by hand (ADR 0010). Next: a converter
+  that maps the Sigma taxonomy to OTel attributes through a configurable table and flags
+  the phrases CLM cannot index, for a human to finish.
 - **Entity risk scoring**: accumulate findings per host / user / IP with time decay; one
   "entity is getting risky" finding instead of ten weak signals (UEBA-style).
 - **Threat-intel enrichment**: match extracted IPs/domains against feeds (abuse.ch,
@@ -207,6 +224,7 @@ TimescaleDB) becomes relevant for multi-instance / multi-tenant operation.
   with novelty, not volume.
 - Forward triages to the sinks; CLM's own `log-analysis/summary` endpoint as a
   zero-infrastructure alternative (needs the Editor role).
+- Scheduled log reviews, with their own budget, reported without creating findings.
 
 ## Knowledge sources
 

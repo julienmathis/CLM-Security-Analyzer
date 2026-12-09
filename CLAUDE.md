@@ -18,8 +18,10 @@ CLM_SA_ADMIN_TOKEN=dev-admin-token-0000 cargo run -- --data-dir data --listen 12
 ```
 
 The web interface lives in `ui/` (plain JavaScript, embedded with `include_str!`, no build
-step); its API is `src/server/api.rs`. Optional AI triage (Anthropic, OpenAI, Mistral) is in
-`src/ai/` (`docs/AI.md`).
+step); its API is `src/server/api.rs`. All CSS sizes are in rem (the root size is fluid, ADR 0011); keep the
+accessibility baseline (labels, focus, keyboard). Optional AI analysis (triage and log
+review, Anthropic, OpenAI, Mistral; every call journaled) is in `src/ai/` (`docs/AI.md`).
+Rules ported from Sigma must keep their DRL 1.1 attribution (`docs/RULES.md`).
 
 Documentation: `docs/SPEC.md` (requirements), `docs/ARCHITECTURE.md`, `docs/adr/` (one
 record per decision: add one with any architectural change), `HANDOFF.md` (current state

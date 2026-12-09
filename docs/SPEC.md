@@ -66,7 +66,7 @@ Out of scope:
   limits repeats per group.
 - **FR-14**: Each finding carries a summary, the observed and expected values, a score,
   the query, its tags and a few truncated sample log lines.
-- **FR-15**: Eight rules are shipped:
+- **FR-15**: 32 rules are shipped. Eight are original:
   - SSH brute force, as a burst and as an anomaly;
   - SSH login from a new source;
   - first sudo use by an account on a host;
@@ -74,6 +74,14 @@ Out of scope:
   - an HTTP 4xx anomaly;
   - a source going silent;
   - an error trend.
+
+  A ninth original rule flags `../` path traversal in web requests. 23 more are ported
+  from Sigma (web exploitation and injection strings, Linux persistence, log tampering,
+  reverse shells, privilege escalation...) and keep the attribution the Detection Rule
+  License 1.1 requires (FR-16).
+- **FR-16**: A rule derived from a third-party rule keeps its authors, a link to the
+  source and the license in its description, and its authors in its tags, which every
+  finding carries.
 
 ### Interface
 
@@ -84,6 +92,10 @@ Out of scope:
 - **FR-22**: Rules can be created, edited, enabled, disabled and deleted. The editor
   previews the query over the last 24 hours, per group, before saving.
 - **FR-23**: The interface requires an admin token; `clm-sa admin-token` prints it.
+- **FR-24**: The interface fits screens from 360 to 2560 pixels and more: text and
+  controls grow with the screen, content keeps a readable width.
+- **FR-25**: The interface meets WCAG 2.2 AA: contrast, visible keyboard focus, full
+  keyboard use, landmarks and labels for screen readers, reduced motion.
 
 ### Delivery
 
@@ -104,6 +116,13 @@ Out of scope:
   per hour.
 - **FR-44**: AI never creates, hides or changes a finding; a failing AI setup never stops
   detection.
+- **FR-45**: The operator can ask the model to review recent logs: a query, a period
+  (5 minutes to 7 days) and a number of lines (up to 1000). The review gives an
+  assessment, a summary, observations with excerpts and ATT&CK ids, and queries to dig
+  further, which run on a click. Reviews need consent to send log lines (FR-43).
+- **FR-46**: Every AI call is listed with its time, purpose, trigger, model, outcome,
+  duration and tokens, over 30 days, with totals and the hourly budget in use. The prompt
+  and the answer are not kept.
 
 ## Non-functional requirements
 
@@ -112,7 +131,7 @@ Out of scope:
 | NFR-1 | Security: see [DEV_RULES.md](DEV_RULES.md). All log content is untrusted. TLS only to CLM, webhooks and AI providers. Secrets are never logged or returned. |
 | NFR-2 | Least privilege: the CLM key needs the User role; the container runs as non-root with a read-only root filesystem and no capabilities. |
 | NFR-3 | Data minimisation: aggregates rather than logs; evidence reduced and truncated; retention (`storage.retention`, default 90 days) also purges triages. |
-| NFR-4 | Bounded resources: response sizes, pages, documents per run, queue sizes, AI calls per hour. |
+| NFR-4 | Bounded resources: response sizes, pages, documents per run, queue sizes, AI calls per hour, lines and patterns per log review. |
 | NFR-5 | Operability: `/healthz`, `/readyz`, Prometheus `/metrics`, structured logs on stderr. |
 | NFR-6 | Footprint: a single static binary and container image under 100 MB, with one volume. |
 
@@ -131,5 +150,6 @@ Out of scope:
 - The suite passes: `cargo test` (unit tests, HTTP API end to end, CLM and AI providers
   against mock servers), `cargo clippy -D warnings` and `cargo deny check`.
 - Against a live tenant, every shipped rule evaluates without an API error. This was
-  checked on 2026-12-07.
+  checked on 2026-12-07, and on 2026-12-09 for the 32 rules.
+- With a real key, triage and log review work end to end (Anthropic, 2026-12-09).
 - The container answers `/healthz` and refuses `/api` without the token (CI).
