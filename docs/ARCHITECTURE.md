@@ -165,6 +165,12 @@ into patterns (lines differing only by numbers), and sends the most frequent and
 rarest patterns. Every call, whatever its outcome, is written to the `ai_calls` journal
 without its content ([ADR 0008](adr/0008-journal-every-ai-call.md)).
 
+**Scheduled reviews** ([ADR 0012](adr/0012-scheduled-log-reviews.md)) run in a third
+task, next to the engine and the triage worker, started only when AI is ready and
+`ai.scheduled_reviews` is not empty. Every minute it compares each schedule with its last
+run (`ai_schedules` table) and runs the due ones one at a time over the last period. Like
+the other tasks, it stops and restarts with every configuration reload.
+
 ## Deployment
 
 Single static-ish binary (`clm-sa`) in a distroless, non-root image. Turnkey mode: one
@@ -172,7 +178,9 @@ volume (`/var/lib/clm-sa`) holds the configuration, rules, secrets and state, al
 from the interface. Configuration-as-code mode: configuration and rules mounted read-only,
 API key as a mounted secret (`CLM_API_KEY_FILE`). Runtime hardening in `docker-compose.yml`: read-only root FS,
 all capabilities dropped, `no-new-privileges`, memory/pids limits. The health check is the
-binary itself (`clm-sa healthcheck`), as the image has no shell.
+binary itself (`clm-sa healthcheck`), as the image has no shell. On a Mac, the same image
+runs under Apple's `container` tool, one lightweight VM per container
+([DEPLOY.md](DEPLOY.md), [ADR 0014](adr/0014-apple-container-on-macos.md)).
 
 One instance per CLM organization. SQLite is deliberate for v1: zero-ops, transactional,
 easily large enough (series are aggregated, not raw logs). A shared store (Postgres or

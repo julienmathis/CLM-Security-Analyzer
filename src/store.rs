@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::finding::Finding;
 
 /// Current schema version, stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE rule_state (
@@ -82,6 +82,34 @@ CREATE TABLE log_reviews (
     payload    TEXT NOT NULL
 );
 ";
+
+/// Version 4: last run of each scheduled log review.
+const SCHEMA_V4: &str = "
+CREATE TABLE ai_schedules (
+    name      TEXT PRIMARY KEY,
+    last_run  INTEGER NOT NULL,
+    last_end  INTEGER NOT NULL,
+    outcome   TEXT NOT NULL,
+    review_id INTEGER,
+    error     TEXT
+);
+";
+
+/// Last run of a scheduled log review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ScheduleRun {
+    pub name: String,
+    /// When the last attempt started.
+    pub last_run: i64,
+    /// End of the window of the last successful run (0 before the first success).
+    pub last_end: i64,
+    /// `ok` or `error`.
+    pub outcome: String,
+    /// The review the last successful run produced.
+    pub review_id: Option<i64>,
+    /// Why the last attempt failed.
+    pub error: Option<String>,
+}
 
 /// One call to an AI provider, as journaled. Holds no prompt or answer content: only
 /// what was asked about, by whom, and how it went.
@@ -207,6 +235,9 @@ impl Store {
             }
             if version < 3 {
                 tx.execute_batch(SCHEMA_V3)?;
+            }
+            if version < 4 {
+                tx.execute_batch(SCHEMA_V4)?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -652,6 +683,61 @@ impl Store {
         .await
     }
 
+    /// Last run of every scheduled review that ran at least once.
+    pub async fn schedule_runs(&self) -> Result<Vec<ScheduleRun>, StoreError> {
+        self.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT name, last_run, last_end, outcome, review_id, error \
+                 FROM ai_schedules ORDER BY name",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(ScheduleRun {
+                    name: r.get(0)?,
+                    last_run: r.get(1)?,
+                    last_end: r.get(2)?,
+                    outcome: r.get(3)?,
+                    review_id: r.get(4)?,
+                    error: r.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    /// Records the last run of a scheduled review, replacing the previous one.
+    pub async fn save_schedule_run(&self, run: ScheduleRun) -> Result<(), StoreError> {
+        self.with(move |c| {
+            c.execute(
+                "INSERT INTO ai_schedules (name, last_run, last_end, outcome, review_id, error) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT (name) DO UPDATE SET last_run = excluded.last_run, \
+                 last_end = excluded.last_end, outcome = excluded.outcome, \
+                 review_id = excluded.review_id, error = excluded.error",
+                params![
+                    run.name,
+                    run.last_run,
+                    run.last_end,
+                    run.outcome,
+                    run.review_id,
+                    run.error
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Forgets the runs of a scheduled review (when it is deleted).
+    pub async fn forget_schedule(&self, name: &str) -> Result<(), StoreError> {
+        let name = name.to_owned();
+        self.with(move |c| {
+            c.execute("DELETE FROM ai_schedules WHERE name = ?1", [name])?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Latest log reviews, most recent first, each with its `id`.
     pub async fn log_reviews(&self, limit: u32) -> Result<Vec<serde_json::Value>, StoreError> {
         self.with(move |c| {
@@ -920,6 +1006,31 @@ mod tests {
         // Purging the finding purges its triage.
         store.purge(100).await.unwrap();
         assert!(store.triage_of("fp").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn schedule_runs_are_upserted_and_forgotten() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.schedule_runs().await.unwrap().is_empty());
+        let ok = ScheduleRun {
+            name: "daily".into(),
+            last_run: 100,
+            last_end: 90,
+            outcome: "ok".into(),
+            review_id: Some(7),
+            error: None,
+        };
+        store.save_schedule_run(ok.clone()).await.unwrap();
+        let failed = ScheduleRun {
+            last_run: 200,
+            outcome: "error".into(),
+            error: Some("budget".into()),
+            ..ok.clone()
+        };
+        store.save_schedule_run(failed.clone()).await.unwrap();
+        assert_eq!(store.schedule_runs().await.unwrap(), vec![failed]);
+        store.forget_schedule("daily").await.unwrap();
+        assert!(store.schedule_runs().await.unwrap().is_empty());
     }
 
     #[tokio::test]

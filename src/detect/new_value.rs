@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::{Context, DetectError, RunInfo, Window, compact_document};
-use crate::clm::model::{lookup, scalar_to_string};
+use crate::clm::model::{MAX_VALUE_LEN, lookup, scalar_to_string, truncate_chars};
 use crate::finding::{Finding, FindingDraft, FindingKind};
 use crate::metrics::Metrics;
 use crate::rules::{NewValueParams, Rule};
@@ -39,7 +39,7 @@ pub(super) async fn run(
 
     let mut counts: BTreeMap<String, (u64, &Value)> = BTreeMap::new();
     for doc in &page.documents {
-        let Some(value) = lookup(doc, &p.field).and_then(scalar_to_string) else {
+        let Some(value) = tracked_value(doc, p) else {
             continue;
         };
         let key = match &rule.group_by {
@@ -117,6 +117,31 @@ pub(super) async fn run(
     Ok(findings)
 }
 
+/// The value a document contributes: the whole field, or the word after the marker.
+fn tracked_value(doc: &Value, p: &NewValueParams) -> Option<String> {
+    let field = lookup(doc, &p.field)?;
+    match &p.after {
+        // Extract from the full text, then truncate: the marker may sit past the cap.
+        Some(marker) => field
+            .as_str()
+            .and_then(|text| word_after(text, marker))
+            .map(|word| truncate_chars(word, MAX_VALUE_LEN)),
+        None => scalar_to_string(field),
+    }
+}
+
+/// The word that follows the first occurrence of `marker` in `text`, without a `(...)`
+/// suffix (`julien(uid=1000)`) nor surrounding quotes, brackets and punctuation.
+fn word_after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    let mut words = text.split_whitespace();
+    words.by_ref().find(|w| *w == marker)?;
+    let word = words.next()?;
+    let word = word.split('(').next().unwrap_or_default();
+    let word = word.trim_matches(|c: char| "\"'`[]{}<>,;".contains(c));
+    let word = word.trim_end_matches([':', '.']);
+    (!word.is_empty()).then_some(word)
+}
+
 fn split_key(key: &str) -> (Option<&str>, &str) {
     match key.split_once(KEY_SEPARATOR) {
         Some((group, value)) => (Some(group), value),
@@ -134,6 +159,49 @@ fn display_key(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_after_takes_the_next_word_cleaned() {
+        let sshd = "Dec  8 16:50:37 host sshd[1468704]: Accepted publickey for root \
+                    from 192.0.2.10 port 62130 ssh2: RSA SHA256:abc";
+        assert_eq!(word_after(sshd, "from"), Some("192.0.2.10"));
+        assert_eq!(word_after(sshd, "for"), Some("root"));
+        let pam = "sudo[42]: pam_unix(sudo:session): session opened for user root(uid=0) \
+                   by alice(uid=1000)";
+        assert_eq!(word_after(pam, "by"), Some("alice"));
+        assert_eq!(word_after("user \"bob\", from x", "user"), Some("bob"));
+        // Missing marker, marker at the end, nothing left after cleaning.
+        assert_eq!(word_after(sshd, "nowhere"), None);
+        assert_eq!(word_after("closed by", "by"), None);
+        assert_eq!(word_after("opened by (uid=0)", "by"), None);
+        // Whole words only: a marker inside a word does not count.
+        assert_eq!(word_after("fromage 1 from 2", "from"), Some("2"));
+    }
+
+    #[test]
+    fn tracked_value_uses_the_marker_on_the_full_text() {
+        let params = |after: Option<&str>| NewValueParams {
+            field: "body.message".into(),
+            after: after.map(str::to_owned),
+            learning_period: std::time::Duration::from_secs(60),
+            max_docs: 10,
+        };
+        let long = format!(
+            "{} Accepted password for root from 198.51.100.7 port 22",
+            "x ".repeat(400)
+        );
+        let doc = serde_json::json!({ "body": { "message": long } });
+        assert_eq!(
+            tracked_value(&doc, &params(Some("from"))).as_deref(),
+            Some("198.51.100.7")
+        );
+        // Without a marker, the whole value (truncated) is tracked.
+        let whole = tracked_value(&doc, &params(None)).unwrap();
+        assert_eq!(whole.chars().count(), MAX_VALUE_LEN + 1);
+        // A marker on a non-text field yields nothing.
+        let doc = serde_json::json!({ "body": { "message": 42 } });
+        assert_eq!(tracked_value(&doc, &params(Some("from"))), None);
+    }
 
     #[test]
     fn keys_roundtrip() {

@@ -1,6 +1,6 @@
 # 0009. On-demand AI log review on a pattern digest
 
-- Status: Accepted
+- Status: Accepted; extended by [0012](0012-scheduled-log-reviews.md)
 - Date: 2026-12-09
 
 ## Context

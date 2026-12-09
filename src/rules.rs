@@ -16,6 +16,8 @@ use crate::config::{ConfigError, read_bounded};
 use crate::finding::Severity;
 
 const DAY: Duration = Duration::from_secs(86_400);
+/// Longest marker word accepted by `new_value.after`.
+const MAX_MARKER_CHARS: usize = 32;
 
 /// Errors raised while loading rules.
 #[derive(Debug, thiserror::Error)]
@@ -136,6 +138,11 @@ pub struct AnomalyParams {
 pub struct NewValueParams {
     /// Field whose values are tracked.
     pub field: String,
+    /// Tracks the word that follows this marker word in `field` instead of the whole
+    /// value: `after = "from"` takes the source address out of an sshd line kept whole
+    /// in `body.message`. A `(...)` suffix and surrounding punctuation are dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
     /// Values seen during this period after the first run are learned silently.
     #[serde(with = "crate::duration::as_str")]
     pub learning_period: Duration,
@@ -260,6 +267,16 @@ impl Rule {
                 }
                 if !(1..=10_000).contains(&p.max_docs) {
                     return Err("max_docs must be between 1 and 10000".into());
+                }
+                if let Some(marker) = &p.after
+                    && (marker.is_empty()
+                        || marker.chars().count() > MAX_MARKER_CHARS
+                        || marker.chars().any(|c| c.is_whitespace() || c.is_control()))
+                {
+                    return Err(format!(
+                        "after must be one word of 1 to {MAX_MARKER_CHARS} characters, \
+                         got {marker:?}"
+                    ));
                 }
             }
             Detection::Trend(p) => {

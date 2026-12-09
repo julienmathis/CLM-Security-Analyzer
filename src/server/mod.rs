@@ -16,7 +16,7 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use secrecy::SecretString;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -96,6 +96,11 @@ fn router(shared: Arc<Shared>, admin_token: Option<SecretString>) -> Router {
                 get(api::list_reviews).post(api::create_review),
             )
             .route("/api/ai/calls", get(api::list_calls))
+            .route(
+                "/api/ai/schedules",
+                get(api::list_schedules).post(api::create_schedule),
+            )
+            .route("/api/ai/schedules/{name}", delete(api::delete_schedule))
             .route_layer(middleware::from_fn_with_state(
                 state.clone(),
                 auth::require_token,

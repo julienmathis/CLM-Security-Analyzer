@@ -9,16 +9,16 @@ Current state of CLM Security Analyzer, for whoever picks it up next. Last updat
 | Area | State |
 | --- | --- |
 | Engine (scheduler, four detectors, SQLite state, sinks) | Done, unit-tested; **runs against a live tenant**. |
-| Shipped rules (32) | 9 original, 23 ported from Sigma ([ADR 0010](docs/adr/0010-port-sigma-rules-under-drl.md)). All accepted by the live tenant (2026-12-09). Thresholds of the original rules not tuned yet. |
+| Shipped rules (33) | 10 original, 23 ported from Sigma ([ADR 0010](docs/adr/0010-port-sigma-rules-under-drl.md)). All accepted by the live tenant. Original rules **tuned on 7 days of live data** (2026-12-09, table in [docs/RULES.md](docs/RULES.md#tuning-on-a-live-tenant)); the two first-seen rules read raw syslog with `after` ([ADR 0013](docs/adr/0013-new-value-word-after-marker.md)). |
 | Web interface (setup, rules with preview, findings, log review, AI history) | Done, end-to-end API tests, checked visually from 390 to 2560 px wide; accessibility baseline ([ADR 0011](docs/adr/0011-fluid-accessible-interface.md)). |
-| AI (Claude, ChatGPT, Mistral): triage, log review, call journal | Done ([docs/AI.md](docs/AI.md), ADRs [0006](docs/adr/0006-advisory-llm-triage-with-hosted-providers.md), [0008](docs/adr/0008-journal-every-ai-call.md), [0009](docs/adr/0009-on-demand-ai-log-review.md)). **Anthropic works with a real key** (Claude Haiku 5.5, effort low): 3 triages, 4 log reviews on 2026-12-09. `OpenAI` and Mistral not tried with real keys. |
-| Container, CI (fmt, clippy, tests, deny, image smoke test) | Done. |
+| AI (Claude, ChatGPT, Mistral): triage, log review (on demand and scheduled), call journal | Done ([docs/AI.md](docs/AI.md), ADRs [0006](docs/adr/0006-advisory-llm-triage-with-hosted-providers.md), [0008](docs/adr/0008-journal-every-ai-call.md), [0009](docs/adr/0009-on-demand-ai-log-review.md)). **Anthropic works with a real key** (Claude Haiku 5.5, effort low): triages, log reviews and a scheduled review on 2026-12-09 ([ADR 0012](docs/adr/0012-scheduled-log-reviews.md)). `OpenAI` and Mistral not tried with real keys. |
+| Container, CI (fmt, clippy, tests, deny, image smoke test) | Done. Apple container script ([docs/DEPLOY.md](docs/DEPLOY.md), [ADR 0014](docs/adr/0014-apple-container-on-macos.md)) written from the tool's reference, **not run yet** (the tool was not installed). |
 
 Checks at the time of writing:
 
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo deny check`
   are clean.
-- `cargo test` passes: 91 unit tests and 5 integration tests.
+- `cargo test` passes: 96 unit tests and 5 integration tests.
 
 ## Run it locally
 
@@ -59,19 +59,38 @@ On the original developer's machine, port 18080 is taken by another container, h
   answers are now rejected. Suggested queries used phrases before the prompt stated the
   CLM rules.
 
+## What tuning the rules taught us (2026-12-09)
+
+- Three original rules could never fire on this tenant: the fields they used
+  (`attributes.source.address`, `attributes.user.name`,
+  `attributes.http.response.status_code`) do not exist. Syslog lines are kept whole in
+  `body.message`; Apache access logs are parsed into `attributes.path`, `status`,
+  `remote_addr` on one host only (the other sits behind a reverse proxy: every client is
+  127.0.0.1, nothing is parsed).
+- Bare words on `body.message` match far more than meant: `Accepted` matched macOS TLS
+  logs, `Invalid AND user` the macOS login window. Scope to the program word (`sshd`).
+- The SSH anomaly rule fired every 5 minutes during a slow brute force (default
+  suppression is one bucket) and auto-triaged each finding: 7 AI calls in 35 minutes.
+  Now `min_count = 30` and `suppress_for = "1h"`.
+- The only Sigma hit in a week was a true positive: a botnet dropper in a request path
+  on the fra1 host (2026-12-05).
+- The one successful SSH login of the week (root, publickey) came from 80.11.97.110,
+  most likely the operator. The scheduled review's question about 151.115.121.151
+  ("encrypted sessions established") is answered by the logs: no `Accepted` line from it.
+
 ## Next steps, by priority
 
 1. **Real-key test of `OpenAI` and Mistral**: *Test key and load models*, then a triage
    and a log review. Check the `/v1/responses` and `/v1/chat/completions` shapes against
    the live APIs; adjust `src/ai/provider.rs` if needed, with a recorded-reply test.
    Anthropic works.
-2. **Tune the shipped rules** on real data: use the live preview to check counts per
-   host, then adjust the thresholds of the web scan and SSH rules. `web.http.client_errors.anomaly`
-   uses `attributes.http.response.status_code`, absent on this tenant (`attributes.status`
-   holds the code). Watch the Sigma-derived rules for false positives (word sets are
-   broader than Sigma substrings).
-3. **Replay fixtures** per shipped rule: recorded CLM responses, expected findings.
-4. Forward triages to the sinks (webhook payload with `triage`); scheduled log reviews.
+2. **Run Apple container for real**: install the tool (signed package, `sudo`), then
+   `scripts/apple-container.sh up`. Check the volume hand-over to user 65532 and the
+   read-only root filesystem; adjust the script and DEPLOY.md.
+3. **Forward to a chat tool**: triages and scheduled reviews to the webhook sink (Slack
+   or Teams payload), so findings are seen outside the interface.
+4. **Replay fixtures** per shipped rule: recorded CLM responses, expected findings.
+   Re-check the tuning after a few weeks (anomaly baselines are now meaningful).
 5. Automated accessibility audit (axe-core in a headless browser in CI).
 6. `openai_compatible` provider for a local model sidecar (logs stay on premises).
 7. Phase 2 of the roadmap: Sigma converter, entity risk scoring, threat-intel enrichment.
@@ -83,10 +102,14 @@ On the original developer's machine, port 18080 is taken by another container, h
 - Editing a rule from the interface rewrites its TOML file, so its comments are lost.
 - Shipped rules are copied to `<data dir>/rules` on first start only. Updating the image
   does not update rules already installed: copy the new files by hand if they were not
-  edited (the local `data/rules` got `20-web.toml`, `40-sigma-web.toml` and
-  `41-sigma-linux.toml` on 2026-12-09).
+  edited (the local `data/rules` got the tuned `10-linux-auth.toml` and `20-web.toml`, and
+  `40-sigma-web.toml`, `41-sigma-linux.toml`, on 2026-12-09).
 - The local `data/config.toml` has AI enabled (Anthropic, `claude-haiku-5-5`, effort
-  low, 30 calls per hour, automatic triage from medium).
+  low, 30 calls per hour, automatic triage from medium) and one scheduled review,
+  `security-6h` (`service_name:security`, every 6 hours, 500 lines): about 4 calls and 70
+  thousand input tokens a day.
+- Saving settings or a schedule reloads the engine: the scheduler restarts too, but its
+  state is in the database, so no extra run happens.
 - CLM can answer HTTP 502 to complex queries over long periods (seen over 7 days on two
   Sigma-derived rules); 5-minute rule windows are fine.
 - Prettier is not installed on the original machine, so the Markdown files were not

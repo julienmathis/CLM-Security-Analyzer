@@ -2153,6 +2153,14 @@ table.data .err {
   margin-top: 0.875rem;
 }
 
+.schedule-form {
+  display: grid;
+  grid-template-columns: 12rem minmax(0, 1fr) 11rem 11rem auto;
+  gap: 0.875rem;
+  align-items: end;
+  margin-top: 1rem;
+}
+
 .review {
   display: grid;
   gap: 1rem;
@@ -2319,16 +2327,19 @@ details.past > .review {
 }
 
 @media (max-width: 1180px) {
-  .review-form {
+  .review-form,
+  .schedule-form {
     grid-template-columns: 1fr 1fr;
   }
-  .review-form .wide {
+  .review-form .wide,
+  .schedule-form .wide {
     grid-column: 1 / -1;
   }
 }
 
 @media (max-width: 860px) {
-  .review-form {
+  .review-form,
+  .schedule-form {
     grid-template-columns: 1fr;
   }
 }

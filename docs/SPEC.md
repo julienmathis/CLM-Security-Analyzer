@@ -66,7 +66,7 @@ Out of scope:
   limits repeats per group.
 - **FR-14**: Each finding carries a summary, the observed and expected values, a score,
   the query, its tags and a few truncated sample log lines.
-- **FR-15**: 32 rules are shipped. Eight are original:
+- **FR-15**: 33 rules are shipped. Eight are original:
   - SSH brute force, as a burst and as an anomaly;
   - SSH login from a new source;
   - first sudo use by an account on a host;
@@ -75,13 +75,17 @@ Out of scope:
   - a source going silent;
   - an error trend.
 
-  A ninth original rule flags `../` path traversal in web requests. 23 more are ported
+  Two more original rules flag `../` path traversal in web requests and the client
+  addresses that probe sensitive paths. 23 more are ported
   from Sigma (web exploitation and injection strings, Linux persistence, log tampering,
   reverse shells, privilege escalation...) and keep the attribution the Detection Rule
   License 1.1 requires (FR-16).
 - **FR-16**: A rule derived from a third-party rule keeps its authors, a link to the
   source and the license in its description, and its authors in its tags, which every
   finding carries.
+- **FR-17**: A first-seen rule can track the word that follows a marker word in a text
+  field (the source address after `from` in an sshd line), for collectors that do not
+  parse it.
 
 ### Interface
 
@@ -123,6 +127,10 @@ Out of scope:
 - **FR-46**: Every AI call is listed with its time, purpose, trigger, model, outcome,
   duration and tokens, over 30 days, with totals and the hourly budget in use. The prompt
   and the answer are not kept.
+- **FR-47**: The operator can schedule log reviews (a name, a query, a period from 1
+  hour to 7 days, a number of lines), up to 10. Each run reviews the last period; a
+  failed run is retried after 15 minutes. Runs count against the hourly budget and
+  appear with the other reviews, tagged with the schedule name.
 
 ## Non-functional requirements
 

@@ -425,3 +425,89 @@ async fn log_reviews_need_ai_and_the_journal_starts_empty() {
     assert_eq!(body["calls"], serde_json::json!([]));
     assert_eq!(body["totals"]["calls"], 0);
 }
+
+#[tokio::test]
+async fn scheduled_reviews_are_added_kept_and_deleted() {
+    let h = Harness::start().await;
+    h.settled().await;
+    let mut body = settings("acme", Some("clm-key-value"));
+    let (code, _) = h
+        .call(reqwest::Method::PUT, "/api/settings", Some(body.clone()))
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    let schedule = |name: &str, every: &str| {
+        Some(json!({ "name": name, "query": "service_name:security", "every": every }))
+    };
+    // AI must be set up first.
+    let (code, _) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/ai/schedules",
+            schedule("daily", "24h"),
+        )
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Without consent to send log lines, runs fail locally: no provider is called.
+    body["ai"] = json!({
+        "enabled": true, "provider": "mistral", "model": "mistral-medium-latest",
+        "effort": "default", "base_url": "", "auto_triage": false, "min_severity": "high",
+        "include_evidence": false, "max_per_hour": 10, "timeout": "60s"
+    });
+    body["ai_api_key"] = json!("mistral-key-value");
+    let (code, _) = h
+        .call(reqwest::Method::PUT, "/api/settings", Some(body.clone()))
+        .await;
+    assert_eq!(code, StatusCode::OK);
+
+    let (code, view) = h
+        .call(
+            reqwest::Method::POST,
+            "/api/ai/schedules",
+            schedule("daily", "24h"),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert_eq!(view["running"], true);
+    assert_eq!(view["schedules"][0]["name"], "daily");
+    assert_eq!(view["schedules"][0]["every"], "1d");
+    assert_eq!(view["schedules"][0]["max_docs"], 500);
+    let config = std::fs::read_to_string(&h.shared.config_path).unwrap();
+    assert!(config.contains("[[ai.scheduled_reviews]]"), "{config}");
+
+    // Duplicates, bad names and periods out of range are refused.
+    for (input, expected) in [
+        (schedule("daily", "6h"), StatusCode::CONFLICT),
+        (schedule("Bad name", "6h"), StatusCode::UNPROCESSABLE_ENTITY),
+        (schedule("short", "10m"), StatusCode::UNPROCESSABLE_ENTITY),
+        (schedule("long", "8d"), StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (code, _) = h
+            .call(reqwest::Method::POST, "/api/ai/schedules", input)
+            .await;
+        assert_eq!(code, expected);
+    }
+
+    // Switching provider keeps the schedules.
+    body["ai"]["provider"] = json!("anthropic");
+    body["ai"]["model"] = json!("claude-haiku-5-5");
+    body["ai_api_key"] = json!("anthropic-key-value");
+    let (code, _) = h
+        .call(reqwest::Method::PUT, "/api/settings", Some(body))
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, view) = h
+        .call(reqwest::Method::GET, "/api/ai/schedules", None)
+        .await;
+    assert_eq!(view["schedules"].as_array().unwrap().len(), 1);
+
+    let (code, view) = h
+        .call(reqwest::Method::DELETE, "/api/ai/schedules/daily", None)
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(view["schedules"], json!([]));
+    let (code, _) = h
+        .call(reqwest::Method::DELETE, "/api/ai/schedules/daily", None)
+        .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}

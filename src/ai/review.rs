@@ -118,6 +118,9 @@ pub struct LogReview {
     /// Patterns found, and patterns sent to the model.
     pub patterns: usize,
     pub patterns_sent: usize,
+    /// Name of the scheduled review that ran it; absent for a review asked by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
     pub assessment: Assessment,
     pub summary: String,
     pub observations: Vec<Observation>,
@@ -140,6 +143,7 @@ pub struct ReviewScope {
     pub read: u64,
     pub patterns: usize,
     pub patterns_sent: usize,
+    pub schedule: Option<String>,
 }
 
 /// Lines that only differ by their numbers.
@@ -343,6 +347,7 @@ pub fn parse_answer(
         read: scope.read,
         patterns: scope.patterns,
         patterns_sent: scope.patterns_sent,
+        schedule: scope.schedule,
         assessment: answer.assessment,
         summary,
         observations,
@@ -427,6 +432,7 @@ mod tests {
             read: 1,
             patterns: 1,
             patterns_sent: 1,
+            schedule: None,
         };
         let message = user_message(&scope, &patterns);
         assert_eq!(message.matches("</logs>").count(), 1);
@@ -444,6 +450,7 @@ mod tests {
             read: 10,
             patterns: 2,
             patterns_sent: 2,
+            schedule: None,
         };
         let meta = ReviewMeta {
             provider: "anthropic".into(),
@@ -495,6 +502,7 @@ mod tests {
             read: 0,
             patterns: 0,
             patterns_sent: 0,
+            schedule: None,
         };
         let meta = ReviewMeta {
             provider: String::new(),
@@ -516,6 +524,7 @@ mod tests {
             read: 0,
             patterns: 0,
             patterns_sent: 0,
+            schedule: None,
         };
         let meta = ReviewMeta {
             provider: String::new(),

@@ -3,13 +3,13 @@
 A long-running engine that watches a [Centreon Log Management](https://docs.centreon.com/logmanagement/)
 tenant through its REST API and reports security findings. It combines:
 
-- **signatures**: known-bad patterns as CLM queries, with thresholds — 32 shipped rules,
+- **signatures**: known-bad patterns as CLM queries, with thresholds — 33 shipped rules,
   23 of them ported from [Sigma](https://github.com/SigmaHQ/sigma) (DRL 1.1, authors kept);
 - **history**: seasonal baselines per host/service, first-seen values, slow trends — a
   spike is judged against what is normal *for this entity at this time of the week*;
 - **evidence**: each finding carries a few truncated sample log lines;
 - **AI analysis** (optional): Claude, ChatGPT or Mistral adds a verdict, a confidence and
-  next steps to each finding, and reviews recent logs on demand — advisory only, detection
+  next steps to each finding, and reviews recent logs on demand or on a schedule — advisory only, detection
   stays rule-based; every call is listed in *AI history*.
 
 Findings are JSON lines on stdout (and optionally a webhook). Operational logs go to stderr.
@@ -21,6 +21,10 @@ docker compose up -d --build
 docker compose exec clm-sa clm-sa admin-token   # prints the interface token
 ```
 
+On a Mac with Apple silicon, Apple's `container` tool works too, without Docker:
+`scripts/apple-container.sh up`, then `scripts/apple-container.sh token`
+([docs/DEPLOY.md](docs/DEPLOY.md)).
+
 Open <http://127.0.0.1:8080>, unlock with the token, and follow the setup:
 
 1. **Settings**: region, organization, and a CLM API token with the **User** role
@@ -31,7 +35,7 @@ Open <http://127.0.0.1:8080>, unlock with the token, and follow the setup:
 4. **Settings › AI analysis** (optional): pick a provider, paste its API key, load the
    models, choose the model and the reasoning effort. Findings, and sample log lines if you
    allow it, are then sent to that provider. **Log review** asks the model what stands out
-   in recent logs; **AI history** lists every call. See [docs/AI.md](docs/AI.md).
+   in recent logs, now or on a schedule; **AI history** lists every call. See [docs/AI.md](docs/AI.md).
 
 Everything (configuration, rules, secrets, history) lives in the `clm-sa-state` volume.
 Secrets typed in the interface are write-only: stored with mode 0600, never sent back.
@@ -63,8 +67,9 @@ a TLS reverse proxy in front.
 - [Functional specification](docs/SPEC.md)
 - [Architecture and roadmap](docs/ARCHITECTURE.md)
 - [Architecture decision records](docs/adr/README.md)
-- [AI analysis: triage, log review, history](docs/AI.md)
-- [Writing rules](docs/RULES.md)
+- [AI analysis: triage, log review, scheduled reviews, history](docs/AI.md)
+- [Writing and tuning rules](docs/RULES.md)
+- [Deployment: Docker Compose, Apple container](docs/DEPLOY.md)
 - [Development rules (security and quality)](docs/DEV_RULES.md)
 - [Handoff: current state and next steps](HANDOFF.md)
 

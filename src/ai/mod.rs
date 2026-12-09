@@ -13,7 +13,7 @@ pub mod triage;
 
 pub use analyst::{
     Analyst, CallPurpose, CallTrigger, MAX_REVIEW_DOCS, ReviewRequest, TriageQueue, journal_entry,
-    record,
+    next_schedule_run, record,
 };
 pub use provider::{AiClient, ModelInfo, Usage};
 pub use review::{Assessment, LogReview};

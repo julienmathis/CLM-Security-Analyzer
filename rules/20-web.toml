@@ -3,11 +3,27 @@
 [[rule]]
 id = "web.scan.sensitive_paths"
 title = "Probing of sensitive paths on a web host"
-description = "HTTP requests for well-known sensitive files (.env, wp-login.php, /etc/passwd, .git/config), typical of automated scanners. Matches words of the access log line in body.message."
+description = "HTTP requests for well-known sensitive files (.env, wp-login.php, /etc/passwd, .git/config), typical of automated scanners, counted per host. Matches words of the access log line in body.message, so it also works on access logs that are not parsed (e.g. behind a reverse proxy, where every client is 127.0.0.1). Internet-facing hosts are scanned all day: low severity, at most one finding per host every 6 hours. web.scan.sensitive_paths.source names the scanners."
 query = '(body.message:GET OR body.message:POST OR body.message:HEAD) AND (body.message:env OR body.message:phpmyadmin OR (body.message:wp AND body.message:login) OR (body.message:etc AND body.message:passwd) OR (body.message:git AND body.message:config))'
 group_by = "resource_attributes.host.name"
 interval = "5m"
+severity = "low"
+suppress_for = "6h"
+tags = ["attack.reconnaissance", "attack.t1595.003"]
+[rule.detection]
+type = "threshold"
+window = "10m"
+threshold = 20
+
+[[rule]]
+id = "web.scan.sensitive_paths.source"
+title = "A client address probing sensitive paths"
+description = "One client address requesting many well-known sensitive files (.env, phpMyAdmin, WordPress login and config, /etc/passwd, .git, .aws, .ssh) within 10 minutes. Needs parsed access logs: attributes.path (raw path, keyword field) and attributes.remote_addr. Tuned on an internet-facing host: about 9 scanning addresses a week at 20 requests in 10 minutes, while slow scanners stay below."
+query = 'attributes.path:*.env* OR attributes.path:*phpmyadmin* OR attributes.path:*phpMyAdmin* OR attributes.path:*wp-login* OR attributes.path:*wp-config* OR attributes.path:*etc/passwd* OR attributes.path:*.git/* OR attributes.path:*.aws/* OR attributes.path:*.ssh/*'
+group_by = "attributes.remote_addr"
+interval = "5m"
 severity = "medium"
+suppress_for = "24h"
 tags = ["attack.reconnaissance", "attack.t1595.003"]
 [rule.detection]
 type = "threshold"
@@ -17,11 +33,12 @@ threshold = 20
 [[rule]]
 id = "web.http.client_errors.anomaly"
 title = "Unusual volume of HTTP 4xx responses"
-description = "Scanning, enumeration or credential stuffing usually shows up as a burst of 4xx."
-query = "attributes.http.response.status_code:[400 TO 499]"
+description = "Scanning, enumeration or credential stuffing usually shows up as a burst of 4xx. Needs the status code in attributes.status (keyword field, as parsed by the Apache access log collector; adapt the field to your collector). Requests from the host itself (127.0.0.1) are left out: local health checks and API pollers that fail all day would set the baseline (seen: a monitoring auto-discovery client answered 401 every minute)."
+query = 'attributes.status:4* AND NOT attributes.remote_addr:"127.0.0.1"'
 group_by = "resource_attributes.host.name"
 interval = "5m"
 severity = "low"
+suppress_for = "1h"
 tags = ["attack.reconnaissance", "attack.t1595"]
 [rule.detection]
 type = "anomaly"
