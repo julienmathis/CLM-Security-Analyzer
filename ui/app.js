@@ -42,7 +42,7 @@
       label: "First seen",
       icon: "sparkle",
       text: "A value never seen before (user, IP, host...).",
-      defaults: { field: "", learning_period: "14d", max_docs: 5000 },
+      defaults: { field: "", after: "", learning_period: "14d", max_docs: 5000 },
     },
     trend: {
       label: "Trend",
@@ -1095,6 +1095,7 @@
         add("min_samples", "Minimum samples", h("input", { type: "number", min: 3, step: 1, value: vals.min_samples }), "History needed before firing");
       } else if (detType === "new_value") {
         add("field", "Tracked field", fieldInput("field", vals.field, { mono: true, list: "field-names", placeholder: "attributes.user.name" }), "Each first occurrence becomes a finding");
+        add("after", "Word after (optional)", fieldInput("after", vals.after || "", { mono: true, placeholder: "from" }), "Track the word that follows this one in the field, e.g. the address after \"from\" in an sshd line");
         add("learning_period", "Learning period", fieldInput("learning_period", vals.learning_period, { mono: true }), "Values seen meanwhile are learned silently");
         add("max_docs", "Max documents", h("input", { type: "number", min: 1, max: 10000, step: 1, value: vals.max_docs }), "Inspected per evaluation");
       } else {
@@ -1110,7 +1111,7 @@
         if (el.type === "number") {
           const v = Number(el.value);
           out[k] = ["min_samples", "max_docs"].includes(k) ? Math.round(v) : v;
-        } else out[k] = el.value.trim();
+        } else if (k !== "after" || el.value.trim()) out[k] = el.value.trim();
       }
       return out;
     };
@@ -1488,7 +1489,7 @@
 
   async function pageReview() {
     loading("review", "Log review");
-    const [data, status] = await Promise.all([api("GET", "/api/ai/reviews?limit=20"), api("GET", "/api/status")]);
+    const [data, status, sched] = await Promise.all([api("GET", "/api/ai/reviews?limit=20"), api("GET", "/api/status"), api("GET", "/api/ai/schedules")]);
     state.status = status;
     const ready = aiReady();
     const query = h("input", { id: "review-query", class: "mono", value: REVIEW_PRESETS[0][1], autocomplete: "off", spellcheck: "false", required: true });
@@ -1511,7 +1512,7 @@
           h(
             "details",
             { class: "past" },
-            h("summary", null, assessmentBadge(r.assessment), h("span", { class: "q", text: r.query }), h("span", { class: "faint", text: `${fmtNum(r.observations.length)} obs. · ${fmtRel(r.created_at)}` })),
+            h("summary", null, assessmentBadge(r.assessment), r.schedule ? h("span", { class: "tag", title: "Scheduled review", text: r.schedule }) : null, h("span", { class: "q", text: r.query }), h("span", { class: "faint", text: `${fmtNum(r.observations.length)} obs. · ${fmtRel(r.created_at)}` })),
             reviewView(r, (q) => submit(q)),
           ),
         ),
@@ -1569,8 +1570,121 @@
           : h("div", { class: "banner bad" }, icon("brain"), h("div", null, h("b", { text: "AI is not enabled" }), h("span", { class: "muted", text: " Choose a provider, a model and a key in Settings › AI analysis, with “Send sample log lines” on." })), h("div", { style: "flex:1" }), h("a", { class: "btn", href: "#/settings" }, icon("settings"), "Settings")),
         form,
         result,
+        scheduledReviews(sched, ready),
         h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", null, icon("history"), "Previous reviews")), past),
       ]),
+    );
+  }
+
+  const SCHEDULE_PERIODS = [
+    ["1h", "Every hour"],
+    ["6h", "Every 6 hours"],
+    ["12h", "Every 12 hours"],
+    ["1d", "Every day"],
+    ["7d", "Every week"],
+  ];
+
+  function periodLabel(every) {
+    const known = SCHEDULE_PERIODS.find(([v]) => v === every);
+    return known ? known[1] : `Every ${every}`;
+  }
+
+  // Scheduled log reviews: list, add, delete.
+  function scheduledReviews(data, ready) {
+    const body = h("tbody");
+    const caption = h("caption");
+    const note = h("div", { "aria-live": "polite" });
+    const draw = (view) => {
+      clear(body);
+      clear(note);
+      const list = view.schedules || [];
+      caption.textContent = list.length ? `${list.length} scheduled ${list.length > 1 ? "reviews" : "review"}` : "No scheduled review";
+      if (list.length && !view.running) note.append(h("div", { class: "banner bad" }, icon("alert"), h("span", { text: "AI is not ready: scheduled reviews wait until it is enabled with a valid key." })));
+      if (!list.length) {
+        body.append(h("tr", null, h("td", { colspan: 6 }, emptyState("clock", "Nothing scheduled", "Add a review below: it runs on its own and reads the logs of the last period each time."))));
+        return;
+      }
+      for (const sc of list) {
+        const last = sc.last;
+        let lastCell;
+        if (!last) lastCell = h("span", { class: "faint", text: "Not run yet" });
+        else
+          lastCell = h(
+            "div",
+            null,
+            h("span", { class: `outcome ${last.outcome}`, text: last.outcome === "ok" ? "Success" : "Error" }),
+            h("div", { class: "faint" }, h("time", { datetime: new Date(last.last_run * 1000).toISOString(), text: fmtRel(last.last_run), title: fmtDate(last.last_run) })),
+            last.error ? h("div", { class: "err", text: last.error }) : null,
+          );
+        const next = sc.next_run && sc.next_run * 1000 > Date.now() ? fmtRel(sc.next_run) : "within a minute";
+        const del = h("button", { type: "button", class: "btn ghost small", "aria-label": `Delete scheduled review ${sc.name}` }, icon("trash"));
+        del.onclick = () => {
+          if (!confirm(`Delete the scheduled review ${sc.name}? Past reviews are kept.`)) return;
+          withBusy(del, async () => {
+            try {
+              draw(await api("DELETE", `/api/ai/schedules/${encodeURIComponent(sc.name)}`));
+              toast(`Scheduled review ${sc.name} deleted`);
+            } catch (err) {
+              toast(err.message, "bad");
+            }
+          });
+        };
+        body.append(
+          h(
+            "tr",
+            null,
+            h("td", { class: "mono", text: sc.name }),
+            h("td", { class: "subject" }, h("span", { class: "mono", text: sc.query })),
+            h("td", null, h("div", { text: periodLabel(sc.every) }), h("div", { class: "faint", text: `${fmtNum(sc.max_docs)} lines at most` })),
+            h("td", null, lastCell),
+            h("td", { text: view.running ? next : "—" }),
+            h("td", { class: "num" }, del),
+          ),
+        );
+      }
+    };
+    draw(data);
+
+    const name = h("input", { id: "schedule-name", class: "mono", autocomplete: "off", spellcheck: "false", required: true, pattern: "[a-z0-9][a-z0-9_\\-]{0,39}", maxlength: 40, placeholder: "daily-security", "aria-describedby": "schedule-name-help" });
+    const query = h("input", { id: "schedule-query", class: "mono", value: REVIEW_PRESETS[0][1], autocomplete: "off", spellcheck: "false", required: true });
+    const every = h("select", { id: "schedule-every" }, SCHEDULE_PERIODS.map(([v, t]) => h("option", { value: v, text: t })));
+    every.value = "1d";
+    const lines = h("select", { id: "schedule-lines" }, [200, 500, 1000].map((n) => h("option", { value: n, text: `${n} lines` })));
+    lines.value = "500";
+    const add = h("button", { class: "btn", type: "submit", disabled: !ready }, icon("clock"), "Schedule");
+    const form = h(
+      "form",
+      {
+        class: "schedule-form",
+        "aria-label": "New scheduled review",
+        onsubmit: (e) => {
+          e.preventDefault();
+          if (!form.reportValidity()) return;
+          withBusy(add, async () => {
+            try {
+              draw(await api("POST", "/api/ai/schedules", { name: name.value.trim(), query: query.value.trim(), every: every.value, max_docs: Number(lines.value) }));
+              toast(`Scheduled review ${name.value.trim()} added`);
+              name.value = "";
+            } catch (err) {
+              toast(err.message, "bad");
+            }
+          });
+        },
+      },
+      h("label", { class: "field", for: "schedule-name" }, h("span", { text: "Name" }), name),
+      h("label", { class: "field wide", for: "schedule-query" }, h("span", { text: "Query" }), query),
+      h("label", { class: "field", for: "schedule-every" }, h("span", { text: "Runs" }), every),
+      h("label", { class: "field", for: "schedule-lines" }, h("span", { text: "Lines read, at most" }), lines),
+      add,
+    );
+    return h(
+      "div",
+      { class: "card" },
+      h("div", { class: "card-head" }, h("h2", null, icon("clock"), "Scheduled reviews")),
+      h("p", { class: "hint", id: "schedule-name-help", text: "Each run reads the logs of the last period and counts against the hourly AI budget, like any other call. After a failure, the run is tried again 15 minutes later. Names use lowercase letters, digits, - and _." }),
+      note,
+      h("div", { class: "table-wrap", tabindex: 0, role: "region", "aria-label": "Scheduled reviews" }, h("table", { class: "data" }, caption, h("thead", null, h("tr", null, ["Name", "Query", "Period", "Last run", "Next run"].map((c) => h("th", { scope: "col", text: c })), h("th", { scope: "col", class: "num" }, h("span", { class: "sr-only", text: "Actions" })))), body)),
+      form,
     );
   }
 
@@ -1582,6 +1696,7 @@
     model_list: { label: "Key test", icon: "key" },
   };
   const OUTCOMES = { ok: "Success", error: "Error", skipped: "Skipped (budget)" };
+  const TRIGGERS = { auto: "automatic", manual: "manual", scheduled: "scheduled" };
 
   function fmtDuration(ms) {
     if (ms < 1000) return `${ms} ms`;
@@ -1615,7 +1730,7 @@
             "tr",
             null,
             h("td", { style: "white-space:nowrap" }, h("time", { datetime: new Date(c.started_at * 1000).toISOString(), text: fmtDate(c.started_at), title: fmtRel(c.started_at) })),
-            h("td", null, h("span", { class: "purpose" }, icon(p.icon), p.label), h("div", { class: "faint", text: c.trigger === "auto" ? "automatic" : "manual" })),
+            h("td", null, h("span", { class: "purpose" }, icon(p.icon), p.label), h("div", { class: "faint", text: TRIGGERS[c.trigger] || c.trigger })),
             h("td", { class: "subject" }, subject),
             h("td", null, h("div", { text: providerLabel(c.provider) }), c.model ? h("div", { class: "faint mono", text: `${c.model}${c.effort ? ` · ${c.effort}` : ""}` }) : null),
             h("td", null, h("span", { class: `outcome ${c.outcome}`, text: OUTCOMES[c.outcome] || c.outcome }), c.error ? h("div", { class: "err", text: c.error }) : null),

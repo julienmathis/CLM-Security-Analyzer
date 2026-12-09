@@ -59,3 +59,11 @@ min_severity = "info"
 # include_evidence = true         # send sample log lines to the provider
 # max_per_hour = 30
 # timeout = "2m"
+#
+# Log reviews run on a schedule (needs include_evidence = true). Each run reads the
+# logs of the last period; every run is one call against max_per_hour.
+# [[ai.scheduled_reviews]]
+# name = "daily-security"         # [a-z0-9_-], shown in the interface and the journal
+# query = "service_name:security"
+# every = "1d"                    # 1h to 7d
+# max_docs = 500                  # log lines read, at most 1000

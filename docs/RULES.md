@@ -69,6 +69,21 @@ With `group_by`, novelty is per group ("first time *this user* on *this host*").
 window holds more matching documents than `max_docs`, a warning is logged and
 `clmsa_truncated_fetches_total` increases: narrow the query.
 
+When the collector does not parse the value into its own field, `after` tracks the word
+that follows a marker word in a text field ([ADR 0013](adr/0013-new-value-word-after-marker.md)):
+
+```toml
+[rule.detection]
+type = "new_value"
+field = "body.message"    # sshd[42]: Accepted publickey for root from 192.0.2.10 port 22
+after = "from"            # → 192.0.2.10
+learning_period = "14d"
+```
+
+The marker is one whole word, case-sensitive, matched at its first occurrence. A `(...)`
+suffix is dropped (`alice(uid=1000)` → `alice`), and so are quotes, brackets and
+trailing punctuation. Documents without the marker are skipped.
+
 ### `trend`
 
 ```toml
@@ -94,8 +109,33 @@ min_daily_mean = 100      # ignore tiny series
   `attributes.path:*../*`, `attributes.status:4*`, `attributes.method:*` (the field
   exists). Matching is exact and case-sensitive. A quoted value is an exact match:
   `attributes.path:"/.env"`. Checked on a live tenant on 2026-12-09.
+- Scope words on `body.message` to the program: `body.message:Accepted` alone also
+  matched macOS TLS logs (`early_data_accepted`), and `Invalid AND user` matched the
+  macOS login window. `body.message:sshd AND ...` keeps to sshd lines.
 - Very broad queries over long periods can fail on the CLM side (HTTP 502); rules run on
   short windows and are not affected, but a preview over a long period may be.
+
+## Tuning on a live tenant
+
+The shipped rules were tuned on 7 days of a live tenant (2026-12-09; two internet-facing
+Linux hosts, one Mac). Use the same method on yours: run each query over a week, grouped
+like the rule, and count the windows over the threshold (the *Live preview* of the rule
+editor shows 24 hours).
+
+| Rule | Before | Change | After |
+| --- | --- | --- | --- |
+| `auth.ssh.failed_login.burst` | 2 hosts, one of them the Mac (login window logs) | scoped to `sshd` | 1 host, 1 window a week |
+| `auth.ssh.failed_login.anomaly` | about 30 windows a week; a finding every 5 minutes during a slow brute force | `min_count` 10 → 30, `suppress_for = "1h"` | 2 windows a week, one finding an hour at most |
+| `auth.ssh.accepted.new_source` | could not fire (`attributes.source.address` absent); `Accepted` matched TLS logs | sshd lines, address after `from` | 1 login a week, from the operator |
+| `auth.sudo.new_user` | could not fire (`attributes.user.name` absent) | pam_unix line, account after `by` | no sudo use on the tenant yet |
+| `web.scan.sensitive_paths` | 19 findings a week, per host | `low`, one finding per host every 6 hours | about 4 a day at most |
+| `web.scan.sensitive_paths.source` (new) | — | per client address, on `attributes.path` | about 9 scanning addresses a week |
+| `web.http.client_errors.anomaly` | could not fire (status in `attributes.status`) | `attributes.status:4*`, localhost left out, `suppress_for = "1h"` | baseline of 5 an hour, bursts up to 570 in 5 minutes |
+
+The Sigma-derived rules had no hit in a week but one, a true positive:
+`exec.shell.suspicious_commands` caught a botnet dropper (`wget` and `chmod 777` of a
+binary in `/tmp`) in a request path. Installations keep their rule files on upgrade:
+copy the updated files to `<data dir>/rules` if they were not edited.
 
 ## Rules ported from Sigma
 

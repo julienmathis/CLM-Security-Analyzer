@@ -74,14 +74,35 @@ retention.
 A review of a busy hour costs about 10 to 20 thousand input tokens and 1 to 2 thousand
 output tokens.
 
+### Scheduled reviews
+
+The **Scheduled reviews** card of the same page runs reviews on their own
+([ADR 0012](adr/0012-scheduled-log-reviews.md)): a name, a query, a period (every hour,
+6 hours, 12 hours, day or week) and a number of lines.
+
+- Each run reviews the logs of the last period, up to the ingestion delay. After an
+  outage, the next run covers the last period only: missed periods are not replayed.
+- Runs go through the hourly budget and the journal like any call (trigger
+  *scheduled*). A run that fails (budget, provider, CLM) is tried again 15 minutes
+  later; the card shows the last outcome, its error and the next run.
+- Results appear in *Previous reviews*, tagged with the schedule name. Like any review,
+  they never create a finding.
+- Schedules are stored in `config.toml` (`[[ai.scheduled_reviews]]`), at most 10, and
+  their last run in the state database. They need AI enabled with *Send sample log
+  lines* on; otherwise every run fails with that reason.
+
+Cost: a 6-hourly review of the security logs (500 lines) is 4 calls and about 70
+thousand input tokens a day with Claude Haiku 5.5 (measured on 2026-12-09: 16.8
+thousand input and 2.2 thousand output tokens per run).
+
 ## AI history
 
 **AI history** lists every call to the provider over 30 days:
 
 - totals: calls, errors, calls refused by the budget, input and output tokens;
 - the last hour against `max_per_hour`;
-- one row per call: time, purpose (finding triage, log review, key test), automatic or
-  manual, the finding or the query, provider, model and effort, outcome and error,
+- one row per call: time, purpose (finding triage, log review, key test), automatic,
+  manual or scheduled, the finding or the query (prefixed with the schedule name), provider, model and effort, outcome and error,
   duration, tokens. A triage row links to its finding.
 
 The journal never keeps the prompt or the answer.
@@ -102,6 +123,12 @@ include_evidence = true       # send the sample log lines
 max_per_hour = 30             # rolling budget (automatic + manual), 1-1000
 timeout = "2m"                # per call, 5s-10m
 max_output_tokens = 16000     # reasoning included, 256-64000
+
+[[ai.scheduled_reviews]]      # up to 10; needs include_evidence = true
+name = "daily-security"       # [a-z0-9][a-z0-9_-]{0,39}, unique
+query = "service_name:security"
+every = "1d"                  # 1h-7d; each run reads the last period
+max_docs = 500                # lines read, 1-1000
 ```
 
 Key resolution order: `CLM_SA_AI_API_KEY_FILE`, then `ai.api_key_file`, then
@@ -172,6 +199,8 @@ advisory triage or review.
 - Token usage, when the provider reports it, is stored with each triage and review, and
   in the journal.
 - A log review reads at most 1000 lines and sends at most 60 patterns.
+- Scheduled reviews: at most 10, each at most once an hour, retried at most every 15
+  minutes after a failure, and counted in `max_per_hour`.
 
 Metrics (`/metrics`, and the counters in `/api/status`): `clmsa_ai_requests_total`,
 `clmsa_ai_errors_total`, `clmsa_ai_triaged_total`, `clmsa_ai_skipped_total`.
@@ -188,9 +217,13 @@ Metrics (`/metrics`, and the counters in `/api/status`): `clmsa_ai_requests_tota
 | `POST /api/ai/reviews` | `{query, window, max_docs?}` → a log review. `window` from `5m` to `7d`, `max_docs` 1–1000 (500). `409` when AI is off or log lines may not be sent, `429` over budget, `502` CLM or provider error. |
 | `GET /api/ai/reviews?limit=` | Latest reviews (20 by default). |
 | `GET /api/ai/calls?days=&limit=` | The call journal (30 days by default), totals, last hour, `max_per_hour`. |
+| `GET /api/ai/schedules` | Scheduled reviews with their last run (`last`) and `next_run`; `running` is false while AI is not ready. |
+| `POST /api/ai/schedules` | `{name, query, every, max_docs?}` → adds one to `config.toml` and reloads. `409` if the name exists, `422` when invalid or AI is not set up. |
+| `DELETE /api/ai/schedules/{name}` | Removes it and forgets its runs; past reviews are kept. |
 
-Triages (`triage`), reviews (`log_reviews`) and the journal (`ai_calls`) are stored in the
-state database (schema version 3) and purged with the retention.
+Triages (`triage`), reviews (`log_reviews`), the journal (`ai_calls`) and the last run of
+each schedule (`ai_schedules`) are stored in the state database (schema version 4); all
+but the schedules are purged with the retention.
 
 ## Troubleshooting
 
@@ -205,6 +238,7 @@ state database (schema version 3) and purged with the retention.
 | "incomplete answer" | The model hit `max_output_tokens`: raise it or lower the effort. |
 | "the model returned an empty review" | A degenerate answer, seen once with a small model at low effort: run it again, or raise the effort. |
 | A suggested query fails with HTTP 400 | The model wrote a phrase on `body.message`: keep single words joined with `AND` ([RULES.md](RULES.md)). |
+| A scheduled review shows "enable Send sample log lines" | Reviews send log lines: turn the option on in Settings › AI analysis. |
 | A log review only covers one host or service | The query is too broad for the number of lines: narrow it (`service_name:...`) or read more lines. |
 
 ## Limitations and roadmap
@@ -212,7 +246,8 @@ state database (schema version 3) and purged with the retention.
 - The Anthropic path runs against the real API (2026-12-09, Claude Haiku 5.5: 3 triages,
   4 log reviews) and a mock server. The `OpenAI` and Mistral request and reply shapes are
   unit-tested against documented examples, but still need a run with real keys.
-- Log reviews are on demand only; scheduled reviews would need their own budget.
+- Scheduled reviews share the hourly budget with triage: a burst of findings can delay
+  a run by 15 minutes or more. There is no separate budget per schedule.
 - Triages are not forwarded to the sinks (stdout, webhook) yet.
 - Local models: a fourth provider type `openai_compatible` (Chat Completions on a private
   network, for Ollama or vLLM as a sidecar) would keep logs on premises.

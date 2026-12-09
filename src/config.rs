@@ -281,6 +281,84 @@ pub struct AiConfig {
     /// Allows a plain `http://` endpoint. Only meant for local mocks in tests.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_insecure_http: bool,
+    /// Log reviews run automatically, each on its own period.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled_reviews: Vec<ScheduledReview>,
+}
+
+/// Most scheduled log reviews accepted in the configuration.
+pub const MAX_SCHEDULED_REVIEWS: usize = 10;
+/// Bounds of a scheduled review period.
+pub const MIN_SCHEDULE_PERIOD: Duration = Duration::from_secs(3600);
+pub const MAX_SCHEDULE_PERIOD: Duration = Duration::from_secs(7 * 86_400);
+/// Longest query accepted for a log review.
+pub const MAX_REVIEW_QUERY_CHARS: usize = 2000;
+/// Most log lines a review reads.
+pub const MAX_REVIEW_DOCS: usize = 1000;
+
+/// A log review run every `every`, over the logs of the last `every`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledReview {
+    /// Identifier, shown in the interface and the AI journal: `[a-z0-9_-]`, 1 to 40.
+    pub name: String,
+    /// CLM query selecting the logs to review.
+    pub query: String,
+    /// Run period, between 1h and 7d.
+    #[serde(with = "crate::duration::as_str")]
+    pub every: Duration,
+    /// Log lines read per run, at most.
+    #[serde(default = "default_scheduled_review_docs")]
+    pub max_docs: usize,
+}
+
+impl ScheduledReview {
+    fn validate(&self) -> Result<(), String> {
+        if !is_valid_schedule_name(&self.name) {
+            return Err(format!(
+                "name must match ^[a-z0-9][a-z0-9_-]{{0,39}}$, got {:?}",
+                self.name
+            ));
+        }
+        check_review_query(&self.query)?;
+        if self.every < MIN_SCHEDULE_PERIOD || self.every > MAX_SCHEDULE_PERIOD {
+            return Err("every must be between 1h and 7d".into());
+        }
+        if !(1..=MAX_REVIEW_DOCS).contains(&self.max_docs) {
+            return Err(format!("max_docs must be between 1 and {MAX_REVIEW_DOCS}"));
+        }
+        Ok(())
+    }
+}
+
+/// Names of scheduled reviews: lowercase letters, digits, `_` and `-`.
+#[must_use]
+pub fn is_valid_schedule_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name.len() <= 40
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// A log review query is one line of 1 to [`MAX_REVIEW_QUERY_CHARS`] characters. CLM
+/// checks the syntax itself.
+pub fn check_review_query(query: &str) -> Result<(), String> {
+    let query = query.trim();
+    if query.is_empty()
+        || query.chars().count() > MAX_REVIEW_QUERY_CHARS
+        || query.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "the query must be one line of 1 to {MAX_REVIEW_QUERY_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
+fn default_scheduled_review_docs() -> usize {
+    500
 }
 
 /// Where the AI provider key comes from, in resolution order.
@@ -311,6 +389,7 @@ impl AiConfig {
             timeout: default_ai_timeout(),
             max_output_tokens: default_ai_max_output_tokens(),
             allow_insecure_http: false,
+            scheduled_reviews: Vec::new(),
         }
     }
 
@@ -376,6 +455,23 @@ impl AiConfig {
         }
         if self.timeout < Duration::from_secs(5) || self.timeout > Duration::from_secs(600) {
             return invalid("timeout must be between 5s and 10m");
+        }
+        if self.scheduled_reviews.len() > MAX_SCHEDULED_REVIEWS {
+            return invalid(&format!(
+                "at most {MAX_SCHEDULED_REVIEWS} scheduled reviews"
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
+        for review in &self.scheduled_reviews {
+            review
+                .validate()
+                .map_err(|e| ConfigError::Invalid(format!("ai.scheduled_reviews: {e}")))?;
+            if !names.insert(review.name.as_str()) {
+                return invalid(&format!(
+                    "scheduled review {:?} is defined twice",
+                    review.name
+                ));
+            }
         }
         Ok(())
     }

@@ -17,18 +17,21 @@ use super::triage::{self, Triage, TriageMeta};
 use super::{AiClient, AiError, Usage};
 use crate::clm::ClmClient;
 use crate::clm::model::truncate_chars;
-use crate::config::AiConfig;
+use crate::config::{AiConfig, ScheduledReview};
 use crate::finding::{Finding, Severity};
 use crate::metrics::Metrics;
 use crate::rules::Rule;
-use crate::store::{AiCallRecord, Store};
+use crate::store::{AiCallRecord, ScheduleRun, Store};
 use crate::timeutil::now_secs;
 
 /// Findings waiting for automatic triage, at most.
 const QUEUE_CAPACITY: usize = 64;
 const HOUR_SECS: i64 = 3600;
-/// Log lines read for a review, at most.
-pub const MAX_REVIEW_DOCS: usize = 1000;
+pub use crate::config::MAX_REVIEW_DOCS;
+/// A scheduled review that failed is tried again after this delay.
+const SCHEDULE_RETRY_SECS: i64 = 900;
+/// How often the scheduler looks for reviews that are due.
+const SCHEDULE_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
 /// Error messages kept in the journal are cut to this length.
 const MAX_JOURNAL_ERROR_CHARS: usize = 500;
 const MAX_JOURNAL_LABEL_CHARS: usize = 200;
@@ -59,6 +62,8 @@ pub enum CallTrigger {
     Auto,
     /// An operator, from the interface or the API.
     Manual,
+    /// A scheduled log review (`ai.scheduled_reviews`).
+    Scheduled,
 }
 
 impl CallTrigger {
@@ -67,6 +72,7 @@ impl CallTrigger {
         match self {
             Self::Auto => "auto",
             Self::Manual => "manual",
+            Self::Scheduled => "scheduled",
         }
     }
 }
@@ -130,6 +136,9 @@ pub struct ReviewRequest {
     pub window_end: i64,
     /// Log lines read at most (bounded by [`MAX_REVIEW_DOCS`]).
     pub max_docs: usize,
+    pub trigger: CallTrigger,
+    /// The scheduled review this run belongs to.
+    pub schedule: Option<String>,
 }
 
 /// Slices a review window is read in, at most.
@@ -165,6 +174,28 @@ async fn read_spread(
     }
     documents.truncate(max_docs);
     Ok((documents, matched))
+}
+
+/// Earliest time `schedule` may run again (Unix seconds), `None` when it never ran (it
+/// is due at once). It runs when a full period of ingested logs has passed since the
+/// end of its last successful window; after a failure, not before
+/// [`SCHEDULE_RETRY_SECS`].
+#[must_use]
+pub fn next_schedule_run(
+    schedule: &ScheduledReview,
+    last: Option<&ScheduleRun>,
+    ingestion_delay: i64,
+) -> Option<i64> {
+    let last = last?;
+    let at = last
+        .last_end
+        .saturating_add(crate::timeutil::secs(schedule.every))
+        .saturating_add(ingestion_delay);
+    Some(if last.outcome == "ok" {
+        at
+    } else {
+        at.max(last.last_run.saturating_add(SCHEDULE_RETRY_SECS))
+    })
 }
 
 /// Triages findings and reviews logs with the configured provider.
@@ -386,6 +417,7 @@ impl Analyst {
             read: documents.len() as u64,
             patterns: found,
             patterns_sent: patterns.len(),
+            schedule: request.schedule.clone(),
         };
         let message = review::user_message(&scope, &patterns);
         let meta = ReviewMeta {
@@ -397,9 +429,12 @@ impl Analyst {
         // The review id is only known once stored: the journal keeps the query.
         let info = CallInfo {
             purpose: CallPurpose::LogReview,
-            trigger: CallTrigger::Manual,
+            trigger: request.trigger,
             subject: None,
-            label: Some(request.query.clone()),
+            label: Some(match &request.schedule {
+                Some(name) => format!("[{name}] {}", request.query),
+                None => request.query.clone(),
+            }),
         };
         let mut result = self
             .ask(
@@ -442,6 +477,88 @@ impl Analyst {
         }
         calls.push_back(now);
         Ok(())
+    }
+
+    /// Runs the scheduled log reviews when they are due, one at a time, until
+    /// `shutdown` flips. Each run reads the logs of the last period, so a long outage
+    /// costs one review, not one per missed period.
+    pub async fn run_schedules(
+        self: Arc<Self>,
+        clm: ClmClient,
+        schedules: Vec<ScheduledReview>,
+        ingestion_delay: i64,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let mut ticker = tokio::time::interval(SCHEDULE_CHECK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = shutdown.wait_for(|s| *s) => break,
+            }
+            let runs = match self.store.schedule_runs().await {
+                Ok(runs) => runs,
+                Err(error) => {
+                    tracing::error!(%error, "cannot read the scheduled review state");
+                    continue;
+                }
+            };
+            for schedule in &schedules {
+                let now = now_secs();
+                let end = now - ingestion_delay;
+                let last = runs.iter().find(|r| r.name == schedule.name);
+                if next_schedule_run(schedule, last, ingestion_delay).is_some_and(|t| now < t) {
+                    continue;
+                }
+                tokio::select! {
+                    () = self.run_schedule(&clm, schedule, last, now, end) => {}
+                    _ = shutdown.wait_for(|s| *s) => return,
+                }
+            }
+        }
+    }
+
+    /// One run of a scheduled review; its outcome is stored, never returned.
+    async fn run_schedule(
+        &self,
+        clm: &ClmClient,
+        schedule: &ScheduledReview,
+        last: Option<&ScheduleRun>,
+        now: i64,
+        end: i64,
+    ) {
+        let request = ReviewRequest {
+            query: schedule.query.clone(),
+            window_start: end - crate::timeutil::secs(schedule.every),
+            window_end: end,
+            max_docs: schedule.max_docs,
+            trigger: CallTrigger::Scheduled,
+            schedule: Some(schedule.name.clone()),
+        };
+        let run = match self.review_logs(clm, &request).await {
+            Ok(review) => ScheduleRun {
+                name: schedule.name.clone(),
+                last_run: now,
+                last_end: end,
+                outcome: "ok".into(),
+                review_id: Some(review.id),
+                error: None,
+            },
+            Err(error) => {
+                tracing::warn!(schedule = %schedule.name, %error, "scheduled log review failed");
+                ScheduleRun {
+                    name: schedule.name.clone(),
+                    last_run: now,
+                    last_end: last.map_or(0, |l| l.last_end),
+                    outcome: "error".into(),
+                    review_id: last.and_then(|l| l.review_id),
+                    error: Some(truncate_chars(&error.to_string(), MAX_JOURNAL_ERROR_CHARS)),
+                }
+            }
+        };
+        if let Err(error) = self.store.save_schedule_run(run).await {
+            tracing::error!(schedule = %schedule.name, %error, "cannot store the scheduled review state");
+        }
     }
 
     /// Drains the queue until it closes (engine rebuilt) or `shutdown` flips.
@@ -718,6 +835,8 @@ mod tests {
                     window_start: 0,
                     window_end: 600,
                     max_docs: 100,
+                    trigger: CallTrigger::Manual,
+                    schedule: None,
                 },
             )
             .await
@@ -779,11 +898,59 @@ mod tests {
             window_start: 0,
             window_end: 1,
             max_docs: 1,
+            trigger: CallTrigger::Manual,
+            schedule: None,
         };
         assert!(matches!(
             analyst.review_logs(&clm, &request).await,
             Err(AiError::Config(_))
         ));
+    }
+
+    #[test]
+    fn schedules_run_after_a_period_and_retry_after_a_delay() {
+        let schedule = ScheduledReview {
+            name: "daily".into(),
+            query: "*".into(),
+            every: std::time::Duration::from_secs(6 * 3600),
+            max_docs: 100,
+        };
+        let (period, delay) = (6 * 3600, 120);
+        // Never ran: due at once.
+        assert_eq!(next_schedule_run(&schedule, None, delay), None);
+        // After a success: once a full period of ingested logs follows the last window.
+        let ok = ScheduleRun {
+            name: "daily".into(),
+            last_run: 10_000,
+            last_end: 9_880,
+            outcome: "ok".into(),
+            review_id: Some(1),
+            error: None,
+        };
+        assert_eq!(
+            next_schedule_run(&schedule, Some(&ok), delay),
+            Some(9_880 + period + delay)
+        );
+        // After a failure: retried after the delay, not at every check...
+        let failed = ScheduleRun {
+            last_run: 50_000,
+            outcome: "error".into(),
+            ..ok.clone()
+        };
+        assert_eq!(
+            next_schedule_run(&schedule, Some(&failed), delay),
+            Some(50_000 + SCHEDULE_RETRY_SECS)
+        );
+        // ...and never before the period is over.
+        let early_failure = ScheduleRun {
+            last_run: 10_100,
+            outcome: "error".into(),
+            ..ok
+        };
+        assert_eq!(
+            next_schedule_run(&schedule, Some(&early_failure), delay),
+            Some(9_880 + period + delay)
+        );
     }
 
     #[test]

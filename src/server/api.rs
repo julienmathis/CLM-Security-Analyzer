@@ -21,12 +21,13 @@ use serde_json::Value;
 use super::AppState;
 use crate::ai::{
     AiClient, AiError, AiStatus, Analyst, CallPurpose, CallTrigger, LogReview, MAX_REVIEW_DOCS,
-    ModelInfo, ReviewRequest, journal_entry, record,
+    ModelInfo, ReviewRequest, journal_entry, next_schedule_run, record,
 };
 use crate::clm::ClmClient;
 use crate::clm::model::{Aggregation, AggregationType, SearchRequest};
 use crate::config::{
-    AI_KEY_ENV, AI_KEY_FILE_ENV, AiConfig, AiEffort, AiProvider, ApiKeySource, SinkConfig,
+    AI_KEY_ENV, AI_KEY_FILE_ENV, AiConfig, AiEffort, AiProvider, ApiKeySource, Config,
+    ScheduledReview, SinkConfig, check_review_query,
 };
 use crate::finding::Severity;
 use crate::fsutil::{CONFIG_MODE, SECRET_MODE, create_private_dir, write_atomic};
@@ -34,7 +35,7 @@ use crate::metrics::Metrics;
 use crate::rulebook::{RuleEntry, Rulebook, RulebookError};
 use crate::rules::Rule;
 use crate::runtime::{EngineStatus, Live, Shared};
-use crate::store::{AiCallRecord, AiCallTotals, DayCount, RuleActivity};
+use crate::store::{AiCallRecord, AiCallTotals, DayCount, RuleActivity, ScheduleRun};
 use crate::timeutil::{align_down, now_secs, secs};
 
 const MAX_SECRET_LEN: usize = 4096;
@@ -521,11 +522,16 @@ fn apply_ai_section(
     section: &AiSection,
     new_key: bool,
 ) -> Result<PathBuf, ApiError> {
-    let mut ai = cfg
-        .ai
-        .take()
+    let previous = cfg.ai.take();
+    let scheduled_reviews = previous
+        .as_ref()
+        .map(|p| p.scheduled_reviews.clone())
+        .unwrap_or_default();
+    let mut ai = previous
         .filter(|p| p.provider == section.provider)
         .unwrap_or_else(|| AiConfig::template(section.provider));
+    // Scheduled reviews do not depend on the provider: keep them across a switch.
+    ai.scheduled_reviews = scheduled_reviews;
     let base_url = section
         .base_url
         .as_deref()
@@ -1026,7 +1032,6 @@ pub(super) async fn triage_finding(
 const MIN_REVIEW_WINDOW_SECS: i64 = 300;
 const MAX_REVIEW_WINDOW_SECS: i64 = 7 * 86_400;
 const DEFAULT_REVIEW_DOCS: u32 = 500;
-const MAX_REVIEW_QUERY_CHARS: usize = 2000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1049,14 +1054,7 @@ pub(super) async fn create_review(
     Json(input): Json<ReviewInput>,
 ) -> ApiResult<ReviewView> {
     let query = input.query.trim().to_owned();
-    if query.is_empty()
-        || query.chars().count() > MAX_REVIEW_QUERY_CHARS
-        || query.chars().any(char::is_control)
-    {
-        return Err(ApiError::invalid(format!(
-            "the query must be one line of 1 to {MAX_REVIEW_QUERY_CHARS} characters"
-        )));
-    }
+    check_review_query(&query).map_err(ApiError::invalid)?;
     let window = crate::duration::parse(input.window.trim())
         .map(secs)
         .map_err(|e| ApiError::invalid(format!("invalid window: {e}")))?;
@@ -1079,6 +1077,8 @@ pub(super) async fn create_review(
         window_start: end - window,
         window_end: end,
         max_docs: max_docs as usize,
+        trigger: CallTrigger::Manual,
+        schedule: None,
     };
     analyst
         .review_logs(&live.client, &request)
@@ -1114,6 +1114,164 @@ pub(super) async fn list_reviews(
         .await
         .map_err(|e| ApiError::internal("cannot read the log reviews", &e))?;
     Ok(Json(ReviewsView { reviews }))
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ScheduleView {
+    #[serde(flatten)]
+    schedule: ScheduledReview,
+    /// Last attempt, if any.
+    last: Option<ScheduleRun>,
+    /// Earliest time of the next run (Unix seconds); absent when due now.
+    next_run: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct SchedulesView {
+    schedules: Vec<ScheduleView>,
+    /// AI is ready, so the schedules actually run.
+    running: bool,
+}
+
+/// The scheduled log reviews and their last runs.
+pub(super) async fn list_schedules(State(state): State<AppState>) -> ApiResult<SchedulesView> {
+    Ok(Json(schedules_view(&state.shared).await?))
+}
+
+async fn schedules_view(shared: &Shared) -> Result<SchedulesView, ApiError> {
+    let (cfg, _) = shared.config_or_template();
+    let schedules = cfg.ai.map(|ai| ai.scheduled_reviews).unwrap_or_default();
+    let delay = secs(cfg.engine.ingestion_delay);
+    let live = shared.live().await;
+    let runs = match &live {
+        Some(live) => live
+            .store
+            .schedule_runs()
+            .await
+            .map_err(|e| ApiError::internal("cannot read the scheduled reviews", &e))?,
+        None => Vec::new(),
+    };
+    Ok(SchedulesView {
+        running: live.is_some_and(|l| l.analyst.is_some()),
+        schedules: schedules
+            .into_iter()
+            .map(|schedule| {
+                let last = runs.iter().find(|r| r.name == schedule.name).cloned();
+                let next_run = next_schedule_run(&schedule, last.as_ref(), delay);
+                ScheduleView {
+                    schedule,
+                    last,
+                    next_run,
+                }
+            })
+            .collect(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ScheduleInput {
+    name: String,
+    query: String,
+    /// Period, like `6h` (1 hour to 7 days).
+    every: String,
+    #[serde(default)]
+    max_docs: Option<usize>,
+}
+
+/// Adds a scheduled log review to the configuration.
+pub(super) async fn create_schedule(
+    State(state): State<AppState>,
+    Json(input): Json<ScheduleInput>,
+) -> ApiResult<SchedulesView> {
+    let every = crate::duration::parse(input.every.trim())
+        .map_err(|e| ApiError::invalid(format!("invalid period: {e}")))?;
+    let schedule = ScheduledReview {
+        name: input.name.trim().to_owned(),
+        query: input.query.trim().to_owned(),
+        every,
+        max_docs: input.max_docs.unwrap_or(DEFAULT_REVIEW_DOCS as usize),
+    };
+    let shared = &state.shared;
+    edit_config(shared, |cfg| {
+        let ai = cfg
+            .ai
+            .as_mut()
+            .ok_or_else(|| ApiError::invalid("set up AI in Settings first"))?;
+        if ai.scheduled_reviews.iter().any(|s| s.name == schedule.name) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "a scheduled review named {:?} already exists",
+                    schedule.name
+                ),
+            ));
+        }
+        ai.scheduled_reviews.push(schedule.clone());
+        Ok(())
+    })
+    .await?;
+    tracing::info!(schedule = %schedule.name, "scheduled log review added from the administration interface");
+    shared.reload_and_wait().await;
+    Ok(Json(schedules_view(shared).await?))
+}
+
+/// Removes a scheduled log review from the configuration, and forgets its runs.
+pub(super) async fn delete_schedule(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<SchedulesView> {
+    let shared = &state.shared;
+    edit_config(shared, |cfg| {
+        let ai = cfg.ai.as_mut().ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, "no scheduled review by that name")
+        })?;
+        let before = ai.scheduled_reviews.len();
+        ai.scheduled_reviews.retain(|s| s.name != name);
+        if ai.scheduled_reviews.len() == before {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "no scheduled review by that name",
+            ));
+        }
+        Ok(())
+    })
+    .await?;
+    if let Some(live) = shared.live().await
+        && let Err(error) = live.store.forget_schedule(&name).await
+    {
+        tracing::warn!(%error, "cannot forget the runs of a deleted scheduled review");
+    }
+    tracing::info!(schedule = %name, "scheduled log review deleted from the administration interface");
+    shared.reload_and_wait().await;
+    Ok(Json(schedules_view(shared).await?))
+}
+
+/// Applies `change` to the configuration on disk, validates and writes it. Does not
+/// reload the engine.
+async fn edit_config(
+    shared: &Shared,
+    change: impl FnOnce(&mut Config) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let _guard = shared.edit_lock.lock().await;
+    if !shared.config_path.exists() {
+        return Err(ApiError::invalid("save the settings first"));
+    }
+    let (mut cfg, error) = shared.config_or_template();
+    if let Some(error) = error {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("the configuration file is not valid, fix it first: {error}"),
+        ));
+    }
+    change(&mut cfg)?;
+    cfg.validate()
+        .map_err(|e| ApiError::invalid(e.to_string()))?;
+    let text = cfg
+        .to_toml()
+        .map_err(|e| ApiError::internal("cannot serialise the configuration", &e))?;
+    write_atomic(&shared.config_path, text.as_bytes(), CONFIG_MODE)
+        .map_err(|e| ApiError::internal("cannot save the configuration", &e))
 }
 
 #[derive(Debug, Serialize)]

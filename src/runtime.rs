@@ -15,14 +15,14 @@ use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
 
 use crate::ai::{AiStatus, Analyst};
 use crate::clm::ClmClient;
-use crate::config::Config;
+use crate::config::{Config, ScheduledReview};
 use crate::engine::Engine;
 use crate::metrics::Metrics;
 use crate::rulebook::Rulebook;
 use crate::rules;
 use crate::sink::SinkSet;
 use crate::store::Store;
-use crate::timeutil::now_secs;
+use crate::timeutil::{now_secs, secs};
 
 /// How long an API call that changed the configuration waits for the engine restart.
 const RELOAD_WAIT: Duration = Duration::from_secs(10);
@@ -137,7 +137,15 @@ pub async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>)
         if let Some(started) = start(&shared).await {
             tasks.push(tokio::spawn(Arc::new(started.engine).run(stop_rx.clone())));
             if let Some((analyst, queue)) = started.triage {
-                tasks.push(tokio::spawn(analyst.run(queue, stop_rx)));
+                tasks.push(tokio::spawn(analyst.run(queue, stop_rx.clone())));
+            }
+            if let Some(s) = started.schedules {
+                tasks.push(tokio::spawn(s.analyst.run_schedules(
+                    s.clm,
+                    s.reviews,
+                    s.ingestion_delay,
+                    stop_rx,
+                )));
             }
         }
         shared.generation.send_modify(|g| *g += 1);
@@ -164,6 +172,16 @@ struct Started {
     engine: Engine,
     /// The triage worker and its queue, when AI triage runs automatically.
     triage: Option<(Arc<Analyst>, mpsc::Receiver<serde_json::Value>)>,
+    /// The scheduled log reviews, when AI is ready and some are configured.
+    schedules: Option<Schedules>,
+}
+
+/// What the scheduled review task needs.
+struct Schedules {
+    analyst: Arc<Analyst>,
+    clm: ClmClient,
+    reviews: Vec<ScheduledReview>,
+    ingestion_delay: i64,
 }
 
 /// Builds the engine from disk and publishes the resulting status.
@@ -267,6 +285,7 @@ fn build(shared: &Shared) -> Result<(Started, Live), BuildFailure> {
         Arc::clone(&shared.metrics),
     );
     let mut triage = None;
+    let mut schedules = None;
     match (ai, analyst) {
         (Some(ai), Some(Ok(analyst))) => {
             let analyst = Arc::new(analyst);
@@ -275,6 +294,18 @@ fn build(shared: &Shared) -> Result<(Started, Live), BuildFailure> {
                 let (queue, rx) = Analyst::queue(&ai, Arc::clone(&shared.metrics));
                 engine = engine.with_triage(queue);
                 triage = Some((Arc::clone(&analyst), rx));
+            }
+            if !ai.scheduled_reviews.is_empty() {
+                tracing::info!(
+                    count = ai.scheduled_reviews.len(),
+                    "scheduled log reviews enabled"
+                );
+                schedules = Some(Schedules {
+                    analyst: Arc::clone(&analyst),
+                    clm: live.client.clone(),
+                    reviews: ai.scheduled_reviews.clone(),
+                    ingestion_delay: secs(live.config.engine.ingestion_delay),
+                });
             }
             live.ai = AiStatus::ready(&ai);
             live.analyst = Some(analyst);
@@ -285,7 +316,14 @@ fn build(shared: &Shared) -> Result<(Started, Live), BuildFailure> {
         }
         _ => {}
     }
-    Ok((Started { engine, triage }, live))
+    Ok((
+        Started {
+            engine,
+            triage,
+            schedules,
+        },
+        live,
+    ))
 }
 
 fn seed_rules(dir: &Path) {

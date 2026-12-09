@@ -17,6 +17,9 @@ accepted: a later record supersedes it and both link to each other.
 | [0009](0009-on-demand-ai-log-review.md) | On-demand AI log review on a pattern digest | Accepted |
 | [0010](0010-port-sigma-rules-under-drl.md) | Ship rules ported from Sigma, under DRL 1.1 | Accepted |
 | [0011](0011-fluid-accessible-interface.md) | A fluid, accessible interface | Accepted |
+| [0012](0012-scheduled-log-reviews.md) | Scheduled log reviews, one period at a time | Accepted |
+| [0013](0013-new-value-word-after-marker.md) | First-seen values taken from the word after a marker | Accepted |
+| [0014](0014-apple-container-on-macos.md) | Apple container as a supported runtime on macOS | Accepted |
 
 New record: copy the template below to `NNNN-short-title.md`, add it to the table.
 
