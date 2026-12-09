@@ -91,6 +91,11 @@ fn router(shared: Arc<Shared>, admin_token: Option<SecretString>) -> Router {
                 post(api::triage_finding),
             )
             .route("/api/ai/models", post(api::ai_models))
+            .route(
+                "/api/ai/reviews",
+                get(api::list_reviews).post(api::create_review),
+            )
+            .route("/api/ai/calls", get(api::list_calls))
             .route_layer(middleware::from_fn_with_state(
                 state.clone(),
                 auth::require_token,

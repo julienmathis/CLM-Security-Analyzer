@@ -167,7 +167,7 @@ async fn attach_evidence(rule: &Rule, findings: &mut [Finding], ctx: Context<'_>
 
 /// Reduces a log document to a few well-known fields, with a truncated message.
 /// Keeps findings small and limits how much raw (possibly personal) data is copied.
-fn compact_document(doc: &Value, max_chars: usize) -> Value {
+pub(crate) fn compact_document(doc: &Value, max_chars: usize) -> Value {
     let mut out = Map::new();
     let timestamp = ["timestamp_nanos", "observed_timestamp_nanos"]
         .iter()

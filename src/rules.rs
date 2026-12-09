@@ -513,4 +513,36 @@ mod tests {
         let rules = load_dir(&dir).unwrap();
         assert!(!rules.is_empty());
     }
+
+    /// Rules ported from Sigma carry what the Detection Rule License 1.1 requires: the
+    /// authors (also copied into every finding, through the tags), a link to the
+    /// upstream rule and the license.
+    #[test]
+    fn sigma_rules_keep_their_attribution() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("rules");
+        let sigma: Vec<Rule> = load_dir(&dir)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.tags.iter().any(|t| t == "sigma"))
+            .collect();
+        assert!(sigma.len() >= 20, "Sigma-derived rules are shipped");
+        for r in &sigma {
+            let tag = |prefix: &str| r.tags.iter().filter(|t| t.starts_with(prefix)).count();
+            assert_eq!(tag("sigma.id="), 1, "{}: upstream id", r.id);
+            assert!(tag("sigma.author=") >= 1, "{}: authors", r.id);
+            assert!(
+                r.description
+                    .contains("https://github.com/SigmaHQ/sigma/blob/"),
+                "{}: link to the upstream rule",
+                r.id
+            );
+            assert!(
+                r.description.contains("Detection Rule License 1.1")
+                    && r.description
+                        .contains("https://github.com/SigmaHQ/Detection-Rule-License"),
+                "{}: license",
+                r.id
+            );
+        }
+    }
 }

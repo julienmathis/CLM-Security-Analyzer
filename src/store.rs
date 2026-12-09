@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::finding::Finding;
 
 /// Current schema version, stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE rule_state (
@@ -55,6 +55,71 @@ CREATE TABLE triage (
     payload     TEXT NOT NULL
 );
 ";
+
+/// Version 3: journal of every AI call, and the results of AI log reviews.
+const SCHEMA_V3: &str = "
+CREATE TABLE ai_calls (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at    INTEGER NOT NULL,
+    duration_ms   INTEGER NOT NULL,
+    purpose       TEXT NOT NULL,
+    trigger       TEXT NOT NULL,
+    provider      TEXT NOT NULL,
+    model         TEXT NOT NULL,
+    effort        TEXT NOT NULL,
+    subject       TEXT,
+    label         TEXT,
+    outcome       TEXT NOT NULL,
+    error         TEXT,
+    request_chars INTEGER NOT NULL,
+    input_tokens  INTEGER,
+    output_tokens INTEGER
+);
+CREATE INDEX ai_calls_by_time ON ai_calls (started_at);
+CREATE TABLE log_reviews (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    payload    TEXT NOT NULL
+);
+";
+
+/// One call to an AI provider, as journaled. Holds no prompt or answer content: only
+/// what was asked about, by whom, and how it went.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct AiCallRecord {
+    /// Set by the store.
+    pub id: i64,
+    pub started_at: i64,
+    pub duration_ms: i64,
+    /// `triage`, `log_review` or `model_list`.
+    pub purpose: String,
+    /// `auto` or `manual`.
+    pub trigger: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+    /// Finding fingerprint or log review id.
+    pub subject: Option<String>,
+    /// Human-readable subject (finding title, review query).
+    pub label: Option<String>,
+    /// `ok`, `error` or `skipped` (budget reached, nothing sent).
+    pub outcome: String,
+    pub error: Option<String>,
+    /// Size of the prompt sent, in characters.
+    pub request_chars: i64,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+}
+
+/// Totals of the AI calls over a period.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct AiCallTotals {
+    pub calls: i64,
+    pub errors: i64,
+    pub skipped: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
 
 /// Errors raised by the store.
 #[derive(Debug, thiserror::Error)]
@@ -139,6 +204,9 @@ impl Store {
             }
             if version < 2 {
                 tx.execute_batch(SCHEMA_V2)?;
+            }
+            if version < 3 {
+                tx.execute_batch(SCHEMA_V3)?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -479,6 +547,134 @@ impl Store {
         .await
     }
 
+    /// Appends a call to the AI journal and returns its id.
+    pub async fn record_ai_call(&self, call: AiCallRecord) -> Result<i64, StoreError> {
+        self.with(move |c| {
+            c.execute(
+                "INSERT INTO ai_calls (started_at, duration_ms, purpose, trigger, provider,
+                    model, effort, subject, label, outcome, error, request_chars,
+                    input_tokens, output_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    call.started_at,
+                    call.duration_ms,
+                    call.purpose,
+                    call.trigger,
+                    call.provider,
+                    call.model,
+                    call.effort,
+                    call.subject,
+                    call.label,
+                    call.outcome,
+                    call.error,
+                    call.request_chars,
+                    call.input_tokens,
+                    call.output_tokens,
+                ],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+    }
+
+    /// AI calls since `since`, most recent first.
+    pub async fn ai_calls(&self, limit: u32, since: i64) -> Result<Vec<AiCallRecord>, StoreError> {
+        self.with(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT id, started_at, duration_ms, purpose, trigger, provider, model, effort,
+                        subject, label, outcome, error, request_chars, input_tokens,
+                        output_tokens
+                 FROM ai_calls WHERE started_at >= ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![since, limit], |r| {
+                Ok(AiCallRecord {
+                    id: r.get(0)?,
+                    started_at: r.get(1)?,
+                    duration_ms: r.get(2)?,
+                    purpose: r.get(3)?,
+                    trigger: r.get(4)?,
+                    provider: r.get(5)?,
+                    model: r.get(6)?,
+                    effort: r.get(7)?,
+                    subject: r.get(8)?,
+                    label: r.get(9)?,
+                    outcome: r.get(10)?,
+                    error: r.get(11)?,
+                    request_chars: r.get(12)?,
+                    input_tokens: r.get(13)?,
+                    output_tokens: r.get(14)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
+    /// Totals of the AI calls since `since`.
+    pub async fn ai_call_totals(&self, since: i64) -> Result<AiCallTotals, StoreError> {
+        self.with(move |c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(outcome = 'error'), 0),
+                        COALESCE(SUM(outcome = 'skipped'), 0),
+                        COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0)
+                 FROM ai_calls WHERE started_at >= ?1",
+                [since],
+                |r| {
+                    Ok(AiCallTotals {
+                        calls: r.get(0)?,
+                        errors: r.get(1)?,
+                        skipped: r.get(2)?,
+                        input_tokens: r.get(3)?,
+                        output_tokens: r.get(4)?,
+                    })
+                },
+            )?)
+        })
+        .await
+    }
+
+    /// Stores a log review and returns its id.
+    pub async fn save_log_review(
+        &self,
+        created_at: i64,
+        review: &serde_json::Value,
+    ) -> Result<i64, StoreError> {
+        let payload = serde_json::to_string(review)?;
+        self.with(move |c| {
+            c.execute(
+                "INSERT INTO log_reviews (created_at, payload) VALUES (?1, ?2)",
+                params![created_at, payload],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+    }
+
+    /// Latest log reviews, most recent first, each with its `id`.
+    pub async fn log_reviews(&self, limit: u32) -> Result<Vec<serde_json::Value>, StoreError> {
+        self.with(move |c| {
+            let mut stmt =
+                c.prepare("SELECT id, payload FROM log_reviews ORDER BY id DESC LIMIT ?1")?;
+            let rows = stmt.query_map([limit], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, payload) = row?;
+                if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&payload) {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("id".into(), id.into());
+                    }
+                    out.push(v);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Number of findings per UTC day and severity since `since`.
     pub async fn finding_histogram(&self, since: i64) -> Result<Vec<DayCount>, StoreError> {
         self.with(move |c| {
@@ -510,6 +706,8 @@ impl Store {
                 "DELETE FROM triage WHERE fingerprint NOT IN (SELECT fingerprint FROM findings)",
                 [],
             )?;
+            removed += tx.execute("DELETE FROM ai_calls WHERE started_at < ?1", [cutoff])?;
+            removed += tx.execute("DELETE FROM log_reviews WHERE created_at < ?1", [cutoff])?;
             tx.commit()?;
             Ok(removed)
         })
@@ -722,5 +920,55 @@ mod tests {
         // Purging the finding purges its triage.
         store.purge(100).await.unwrap();
         assert!(store.triage_of("fp").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ai_calls_are_journaled_totalled_and_purged() {
+        let store = Store::open_in_memory().unwrap();
+        let call = |at, outcome: &str, tokens| AiCallRecord {
+            started_at: at,
+            purpose: "triage".into(),
+            trigger: "auto".into(),
+            outcome: outcome.into(),
+            input_tokens: tokens,
+            output_tokens: tokens.map(|t| t / 10),
+            ..AiCallRecord::default()
+        };
+        store
+            .record_ai_call(call(10, "ok", Some(1000)))
+            .await
+            .unwrap();
+        store.record_ai_call(call(20, "error", None)).await.unwrap();
+        let id = store
+            .record_ai_call(call(30, "skipped", None))
+            .await
+            .unwrap();
+        let calls = store.ai_calls(10, 0).await.unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].id, id, "most recent first");
+        assert_eq!(store.ai_calls(10, 15).await.unwrap().len(), 2);
+        let totals = store.ai_call_totals(0).await.unwrap();
+        assert_eq!(
+            totals,
+            AiCallTotals {
+                calls: 3,
+                errors: 1,
+                skipped: 1,
+                input_tokens: 1000,
+                output_tokens: 100
+            }
+        );
+
+        let review = store
+            .save_log_review(25, &serde_json::json!({"summary": "quiet"}))
+            .await
+            .unwrap();
+        let reviews = store.log_reviews(5).await.unwrap();
+        assert_eq!(reviews[0]["id"], review);
+        assert_eq!(reviews[0]["summary"], "quiet");
+
+        store.purge(26).await.unwrap();
+        assert_eq!(store.ai_calls(10, 0).await.unwrap().len(), 1);
+        assert!(store.log_reviews(5).await.unwrap().is_empty());
     }
 }

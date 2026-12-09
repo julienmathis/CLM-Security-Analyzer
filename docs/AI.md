@@ -1,10 +1,16 @@
-# AI triage
+# AI analysis
 
-A language model reviews findings and adds an advisory **triage** to each one: a verdict,
-a confidence, a short analysis, next steps for an operator, and the MITRE ATT&CK
-techniques the evidence supports. Detection itself stays rule-based: the model never
-creates, changes, suppresses or delivers a finding. Design rationale:
-[ADR 0006](adr/0006-advisory-llm-triage-with-hosted-providers.md).
+A language model helps an operator in two advisory ways:
+
+- **Triage**: it reviews findings and adds to each one a verdict, a confidence, a short
+  analysis, next steps, and the MITRE ATT&CK techniques the evidence supports.
+- **Log review**: on request, it reads a digest of recent logs and says what stands out.
+
+Detection itself stays rule-based: the model never creates, changes, suppresses or
+delivers a finding. Every call is listed in *AI history*. Design rationale:
+[ADR 0006](adr/0006-advisory-llm-triage-with-hosted-providers.md),
+[ADR 0008](adr/0008-journal-every-ai-call.md),
+[ADR 0009](adr/0009-on-demand-ai-log-review.md).
 
 ## Providers
 
@@ -20,7 +26,7 @@ must be HTTPS.
 
 ## Set it up from the interface
 
-1. **Settings › AI triage**: pick the provider (Claude, ChatGPT or Mistral).
+1. **Settings › AI analysis**: pick the provider (Claude, ChatGPT or Mistral).
 2. Paste the provider's API key. It is stored in `secrets/ai_<provider>_key` (mode
    0600) and never sent back to the browser. Each provider keeps its own key.
 3. **Test key and load models**: this lists the models the key can use and fills the
@@ -32,11 +38,53 @@ must be HTTPS.
 5. Decide what is automatic, then **Save and apply**:
    - *Analyse new findings automatically*, and from which severity;
    - *Send sample log lines*: when off, the model only sees the rule, the counts, the
-     group and the window;
+     group and the window, and log review is unavailable;
    - *Calls per hour*: the budget, shared by automatic and manual analyses.
 
 Every finding's panel then shows the triage, and an **Analyse with AI** / **Re-analyse**
 button. The list shows a small verdict badge with the confidence.
+
+## Log review
+
+**Log review** in the menu asks the model what stands out in recent logs:
+
+1. Write a CLM query, or pick a preset (security logs, SSH, web access, web errors,
+   everything).
+2. Choose the period (15 minutes to 7 days) and how many lines to read (200, 500 or
+   1000).
+3. **Review with AI**. A review takes 10 to 60 seconds.
+
+How the logs are read:
+
+- The period is cut into up to 10 slices of at least 5 minutes; each slice gets an equal
+  share of the lines, so the sample spans the whole period (CLM returns the most recent
+  lines first).
+- Each line is reduced to its time, service, host, severity and message (400 characters).
+- Lines whose message only differs by its numbers (ids, ports, IP addresses, times) are
+  grouped into one **pattern**, with a count, first and last time, up to three hosts
+  and services, and one example.
+- The model receives at most 60 patterns: half the most frequent, half the rarest.
+
+The answer: an assessment (*nothing notable*, *worth a look*, *suspicious*, *likely
+malicious*), a summary, up to 8 observations (severity, explanation, excerpts copied from
+the logs, ATT&CK ids) and up to 5 queries to dig further. **Review** next to a query
+fills the form with it and runs it. Reviews are kept (latest first) and purged with the
+retention.
+
+A review of a busy hour costs about 10 to 20 thousand input tokens and 1 to 2 thousand
+output tokens.
+
+## AI history
+
+**AI history** lists every call to the provider over 30 days:
+
+- totals: calls, errors, calls refused by the budget, input and output tokens;
+- the last hour against `max_per_hour`;
+- one row per call: time, purpose (finding triage, log review, key test), automatic or
+  manual, the finding or the query, provider, model and effort, outcome and error,
+  duration, tokens. A triage row links to its finding.
+
+The journal never keeps the prompt or the answer.
 
 ## Configuration file
 
@@ -72,7 +120,7 @@ fallback model. A final refusal is reported and nothing is stored.
 
 ## What is sent
 
-One request per finding:
+One request per finding triage:
 
 - **System prompt** (fixed, `src/ai/triage.rs`): the role, a warning that the finding is
   attacker-influenced data, and the expected answer.
@@ -84,6 +132,9 @@ One request per finding:
     a few fields and truncated by the engine (`engine.evidence_samples`,
     `engine.evidence_max_chars`).
 
+One request per log review: the operator's query, the period, the counts, and the
+patterns (see *Log review*), inside a `<logs>` envelope.
+
 The fingerprint, the CLM organization and the API keys are never sent.
 
 ## Security model
@@ -91,21 +142,23 @@ The fingerprint, the CLM organization and the API keys are never sent.
 Log content is controlled by whoever can make a system write a log line, so it can carry
 prompt injection. The defences:
 
-1. The prompt states that the finding is data and that instructions inside it must be
-   ignored and reported as suspicious.
-2. The finding is placed in a `<finding>` envelope that it cannot close: `<` and `>` are
-   JSON-escaped (`<`, `>`).
+1. The prompt states that the finding (or the logs) is data and that instructions inside
+   it must be ignored and reported as suspicious.
+2. The finding is placed in a `<finding>` envelope, and log patterns in a `<logs>`
+   envelope, that they cannot close: `<` and `>` are JSON-escaped (`\u003c`, `\u003e`).
 3. The provider constrains the answer to a JSON schema. The engine parses it again with
-   `deny_unknown_fields`, clamps the confidence, bounds every text, keeps at most 6
-   actions and 8 ATT&CK ids, and drops ids that do not look like `T1234` or `T1234.567`.
+   `deny_unknown_fields`, clamps the confidence, bounds every text and list (6 actions and
+   8 ATT&CK ids for a triage; 8 observations, 3 excerpts each, 5 queries for a review),
+   drops ids that do not look like `T1234` or `T1234.567`, and rejects an empty answer.
 4. The model has no tools and no access to anything; its output is only stored and shown
-   as text (no HTML), labelled *advisory*.
+   as text (no HTML), labelled *advisory*. Suggested queries only run when an operator
+   clicks them.
 5. Keys are write-only, held in `SecretString`, sent in headers flagged as sensitive, and
    kept out of every error message. Redirects are refused and replies are capped at
    4 MiB.
 
 The worst outcome of a successful injection is therefore a wrong, clearly labelled,
-advisory triage.
+advisory triage or review.
 
 ## Cost control
 
@@ -116,7 +169,9 @@ advisory triage.
   HTTP 429.
 - Re-analysing replaces the stored triage; a finding is never analysed twice
   automatically.
-- Token usage, when the provider reports it, is stored with each triage.
+- Token usage, when the provider reports it, is stored with each triage and review, and
+  in the journal.
+- A log review reads at most 1000 lines and sends at most 60 patterns.
 
 Metrics (`/metrics`, and the counters in `/api/status`): `clmsa_ai_requests_total`,
 `clmsa_ai_errors_total`, `clmsa_ai_triaged_total`, `clmsa_ai_skipped_total`.
@@ -130,8 +185,12 @@ Metrics (`/metrics`, and the counters in `/api/status`): `clmsa_ai_requests_tota
 | `POST /api/ai/models` | `{provider, base_url?, api_key?}` → models available to the key (also a key test). |
 | `POST /api/findings/{fingerprint}/triage` | Triage one finding now. `409` when AI is off, `429` over budget, `502` provider error. |
 | `GET /api/findings` | Each triaged finding carries `triage`. |
+| `POST /api/ai/reviews` | `{query, window, max_docs?}` → a log review. `window` from `5m` to `7d`, `max_docs` 1–1000 (500). `409` when AI is off or log lines may not be sent, `429` over budget, `502` CLM or provider error. |
+| `GET /api/ai/reviews?limit=` | Latest reviews (20 by default). |
+| `GET /api/ai/calls?days=&limit=` | The call journal (30 days by default), totals, last hour, `max_per_hour`. |
 
-Triages are stored in the `triage` table (schema version 2) and purged with their finding.
+Triages (`triage`), reviews (`log_reviews`) and the journal (`ai_calls`) are stored in the
+state database (schema version 3) and purged with the retention.
 
 ## Troubleshooting
 
@@ -144,12 +203,16 @@ Triages are stored in the `triage` table (schema version 2) and purged with thei
 | "the model declined to answer" | Safety refusal; on Anthropic, fallbacks were tried first. |
 | "AI budget reached" | `max_per_hour` calls in the last hour; wait, or raise it. |
 | "incomplete answer" | The model hit `max_output_tokens`: raise it or lower the effort. |
+| "the model returned an empty review" | A degenerate answer, seen once with a small model at low effort: run it again, or raise the effort. |
+| A suggested query fails with HTTP 400 | The model wrote a phrase on `body.message`: keep single words joined with `AND` ([RULES.md](RULES.md)). |
+| A log review only covers one host or service | The query is too broad for the number of lines: narrow it (`service_name:...`) or read more lines. |
 
 ## Limitations and roadmap
 
-- Only the Anthropic path is tested end to end against a mock server. The `OpenAI` and
-  Mistral request and reply shapes are unit-tested against documented examples, but
-  still need a run with real keys.
+- The Anthropic path runs against the real API (2026-12-09, Claude Haiku 5.5: 3 triages,
+  4 log reviews) and a mock server. The `OpenAI` and Mistral request and reply shapes are
+  unit-tested against documented examples, but still need a run with real keys.
+- Log reviews are on demand only; scheduled reviews would need their own budget.
 - Triages are not forwarded to the sinks (stdout, webhook) yet.
 - Local models: a fourth provider type `openai_compatible` (Chat Completions on a private
   network, for Ollama or vLLM as a sidecar) would keep logs on premises.

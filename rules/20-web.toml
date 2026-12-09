@@ -29,3 +29,18 @@ bucket = "5m"
 seasonality = "weekly"
 sensitivity = 5.0
 min_count = 50
+
+[[rule]]
+id = "web.traversal.dot_segments"
+title = "Path traversal attempt (../) in a web request"
+description = "A request path that climbs directories with '../', to read files outside the web root (/etc/passwd, .env, wp-config.php, cloud credentials). Broader than the Sigma-derived web.traversal.plain, which needs three levels and a target under /etc/. Needs attributes.path (raw path as sent, keyword field) and attributes.remote_addr. A 200 answer is not proof of success: frameworks often answer their login page."
+query = 'attributes.path:*../* OR attributes.path:*..%2f* OR attributes.path:*%2e%2e*'
+group_by = "attributes.remote_addr"
+interval = "5m"
+severity = "medium"
+suppress_for = "1h"
+tags = ["attack.initial_access", "attack.t1190", "attack.discovery", "attack.t1083"]
+[rule.detection]
+type = "threshold"
+window = "15m"
+threshold = 1

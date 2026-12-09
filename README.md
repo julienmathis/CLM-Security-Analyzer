@@ -3,12 +3,14 @@
 A long-running engine that watches a [Centreon Log Management](https://docs.centreon.com/logmanagement/)
 tenant through its REST API and reports security findings. It combines:
 
-- **signatures**: known-bad patterns as CLM queries, with thresholds;
+- **signatures**: known-bad patterns as CLM queries, with thresholds — 32 shipped rules,
+  23 of them ported from [Sigma](https://github.com/SigmaHQ/sigma) (DRL 1.1, authors kept);
 - **history**: seasonal baselines per host/service, first-seen values, slow trends — a
   spike is judged against what is normal *for this entity at this time of the week*;
 - **evidence**: each finding carries a few truncated sample log lines;
-- **AI triage** (optional): Claude, ChatGPT or Mistral adds a verdict, a confidence and next
-  steps to each finding — advisory only, detection stays rule-based.
+- **AI analysis** (optional): Claude, ChatGPT or Mistral adds a verdict, a confidence and
+  next steps to each finding, and reviews recent logs on demand — advisory only, detection
+  stays rule-based; every call is listed in *AI history*.
 
 Findings are JSON lines on stdout (and optionally a webhook). Operational logs go to stderr.
 
@@ -26,9 +28,10 @@ Open <http://127.0.0.1:8080>, unlock with the token, and follow the setup:
 2. **Rules**: the shipped rules are installed; review them, test any query on the last 24 h
    (*Live preview*), enable, tune or create rules.
 3. **Overview / Findings**: findings appear as rules fire, with their evidence.
-4. **Settings › AI triage** (optional): pick a provider, paste its API key, load the
+4. **Settings › AI analysis** (optional): pick a provider, paste its API key, load the
    models, choose the model and the reasoning effort. Findings, and sample log lines if you
-   allow it, are then sent to that provider. See [docs/AI.md](docs/AI.md).
+   allow it, are then sent to that provider. **Log review** asks the model what stands out
+   in recent logs; **AI history** lists every call. See [docs/AI.md](docs/AI.md).
 
 Everything (configuration, rules, secrets, history) lives in the `clm-sa-state` volume.
 Secrets typed in the interface are write-only: stored with mode 0600, never sent back.
@@ -60,7 +63,7 @@ a TLS reverse proxy in front.
 - [Functional specification](docs/SPEC.md)
 - [Architecture and roadmap](docs/ARCHITECTURE.md)
 - [Architecture decision records](docs/adr/README.md)
-- [AI triage](docs/AI.md)
+- [AI analysis: triage, log review, history](docs/AI.md)
 - [Writing rules](docs/RULES.md)
 - [Development rules (security and quality)](docs/DEV_RULES.md)
 - [Handoff: current state and next steps](HANDOFF.md)

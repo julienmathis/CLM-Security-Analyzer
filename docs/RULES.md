@@ -90,4 +90,41 @@ min_daily_mean = 100      # ignore tiny series
   `(body.message:Failed AND body.message:password)`. Punctuation splits words:
   `/etc/passwd` is `etc` and `passwd`. The rule preview shows such errors before saving.
 - Severity numbers follow OpenTelemetry: 9–12 INFO, 13–16 WARN, 17–20 ERROR, 21–24 FATAL.
-- No leading wildcards (`*foo`).
+- Keyword fields accept wildcards anywhere, leading ones included:
+  `attributes.path:*../*`, `attributes.status:4*`, `attributes.method:*` (the field
+  exists). Matching is exact and case-sensitive. A quoted value is an exact match:
+  `attributes.path:"/.env"`. Checked on a live tenant on 2026-12-09.
+- Very broad queries over long periods can fail on the CLM side (HTTP 502); rules run on
+  short windows and are not affected, but a preview over a long period may be.
+
+## Rules ported from Sigma
+
+`rules/40-sigma-web.toml` and `rules/41-sigma-linux.toml` hold rules ported by hand from
+[SigmaHQ](https://github.com/SigmaHQ/sigma) at commit
+`06c6890432a01ba6112b448642308ac0e52696d9` ([ADR 0010](adr/0010-port-sigma-rules-under-drl.md)).
+They are licensed under the
+[Detection Rule License 1.1](https://github.com/SigmaHQ/Detection-Rule-License), which
+requires keeping the authors, a link to the rule and the license, and keeping the authors
+in messages based on matches. So each ported rule:
+
+- states, at the end of its `description`, the Sigma title and id, the authors, the
+  pinned link to the upstream file, the license, and what was modified;
+- carries the tags `sigma`, `sigma.id=<uuid>` and one `sigma.author=<name>` per author:
+  tags are copied into every finding.
+
+A test (`sigma_rules_keep_their_attribution`) enforces both. Keep them when you edit a
+ported rule, and add "Modified: ..." to the description.
+
+How Sigma maps to CLM:
+
+| Sigma | CLM rule |
+| --- | --- |
+| `keywords`, `\|contains` on the message | Single words of `body.message`, AND-ed: word order and adjacency are lost. |
+| `\|contains` on a URL or path | Wildcards on the keyword field `attributes.path` (`*../../../etc/*`), case-sensitive. |
+| URL-encoded values | The token after the hex digits: `%3Cscript` is `3cscript`. |
+| Punctuation-only patterns (`../`, `={{`) | Not possible on `body.message`; use a keyword field or drop the pattern. |
+| `logsource: webserver` | `attributes.method:*` (the line is an access log). |
+| `level` | `severity`. |
+
+Ported rules are threshold rules: one event in 5 minutes, grouped by source address (web)
+or host, repeats suppressed for 1 hour (web) or 30 minutes (host).

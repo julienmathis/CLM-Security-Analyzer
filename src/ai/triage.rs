@@ -166,14 +166,14 @@ pub fn user_message(
 
 /// JSON with `<` and `>` escaped, so that no string inside can close the `<finding>`
 /// envelope. Both are only ever found inside strings in JSON, where `\u003c` is valid.
-fn encode_for_prompt(v: &Value) -> String {
+pub(super) fn encode_for_prompt(v: &Value) -> String {
     serde_json::to_string_pretty(v)
         .unwrap_or_default()
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
 }
 
-fn one_line(s: &str) -> String {
+pub(super) fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -181,6 +181,11 @@ fn one_line(s: &str) -> String {
 pub fn parse_answer(text: &str, usage: Usage, meta: TriageMeta) -> Result<Triage, AiError> {
     let answer: ModelAnswer = serde_json::from_str(strip_fences(text))
         .map_err(|e| AiError::Decode(format!("the answer does not match the schema: {e}")))?;
+    if answer.summary.trim().is_empty() {
+        return Err(AiError::Decode(
+            "the model returned an empty triage: try again, or raise the effort".into(),
+        ));
+    }
     Ok(Triage {
         verdict: answer.verdict,
         confidence: u8::try_from(answer.confidence.clamp(0, 100)).unwrap_or(0),
@@ -193,17 +198,7 @@ pub fn parse_answer(text: &str, usage: Usage, meta: TriageMeta) -> Result<Triage
             .filter(|a| !a.is_empty())
             .take(MAX_ACTIONS)
             .collect(),
-        attack_techniques: {
-            let mut ids: Vec<String> = answer
-                .attack_techniques
-                .iter()
-                .map(|t| t.trim().to_ascii_uppercase())
-                .filter(|t| is_technique_id(t))
-                .collect();
-            ids.dedup();
-            ids.truncate(MAX_TECHNIQUES);
-            ids
-        },
+        attack_techniques: clean_techniques(&answer.attack_techniques, MAX_TECHNIQUES),
         provider: meta.provider,
         model: meta.model,
         effort: meta.effort,
@@ -225,7 +220,7 @@ pub struct TriageMeta {
 }
 
 /// Some models wrap JSON in a Markdown code fence despite the schema.
-fn strip_fences(text: &str) -> &str {
+pub(super) fn strip_fences(text: &str) -> &str {
     let t = text.trim();
     t.strip_prefix("```json")
         .or_else(|| t.strip_prefix("```"))
@@ -234,12 +229,26 @@ fn strip_fences(text: &str) -> &str {
 }
 
 /// Drops control characters (newlines kept), trims and bounds the length.
-fn clean_text(s: &str, max: usize) -> String {
+pub(super) fn clean_text(s: &str, max: usize) -> String {
     let cleaned: String = s
         .chars()
         .filter(|c| !c.is_control() || *c == '\n')
         .collect();
     crate::clm::model::truncate_chars(cleaned.trim(), max)
+}
+
+/// Keeps the well-formed ATT&CK technique ids, upper-cased, without duplicates.
+pub(super) fn clean_techniques(raw: &[String], max: usize) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in raw.iter().map(|t| t.trim().to_ascii_uppercase()) {
+        if is_technique_id(&id) && !ids.contains(&id) {
+            ids.push(id);
+        }
+        if ids.len() == max {
+            break;
+        }
+    }
+    ids
 }
 
 /// `T` followed by four digits, optionally `.` and three digits.

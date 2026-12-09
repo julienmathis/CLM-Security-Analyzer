@@ -80,6 +80,7 @@
     info: "M12 16v-4m0-4h.01M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
     radar: "M12 12 19 5M21 12a9 9 0 1 1-9-9m5 9a5 5 0 1 1-5-5",
     refresh: "M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5",
+    history: "M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5m4-1v5l4 2",
     brain: "M7 4h10a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Zm5 3.5 1.2 3.3 3.3 1.2-3.3 1.2L12 16.5l-1.2-3.3L7.5 12l3.3-1.2L12 7.5ZM9 1v3m6-3v3M9 20v3m6-3v3M1 9h3m-3 6h3m16-6h3m-3 6h3",
   };
 
@@ -219,7 +220,7 @@
 
   function toast(message, kind = "ok") {
     const box = document.getElementById("toasts");
-    const el = h("div", { class: `toast ${kind}`, role: "status" }, icon(kind === "ok" ? "check" : "alert"), h("div", { text: message }));
+    const el = h("div", { class: `toast ${kind}`, role: kind === "ok" ? "status" : "alert" }, icon(kind === "ok" ? "check" : "alert"), h("div", { text: message }));
     box.append(el);
     setTimeout(() => {
       el.classList.add("out");
@@ -254,11 +255,12 @@
     const root = document.getElementById("app");
     clear(root);
     const input = h("input", {
+      id: "login-token",
       type: "password",
       placeholder: "Admin token",
       autocomplete: "current-password",
-      "aria-label": "Admin token",
       class: "mono",
+      required: true,
     });
     const button = h("button", { class: "btn primary", type: "submit" }, icon("key"), "Unlock");
     const card = h(
@@ -286,6 +288,8 @@
             }
           },
         },
+        h("input", { type: "text", autocomplete: "username", value: "admin", hidden: true, "aria-hidden": "true", tabindex: -1 }),
+        h("label", { class: "sr-only", for: "login-token", text: "Admin token" }),
         input,
         button,
       ),
@@ -296,7 +300,8 @@
         h("code", { text: "docker compose exec clm-sa clm-sa admin-token" }),
       ),
     );
-    root.append(h("div", { class: "login" }, card));
+    document.title = "Sign in · CLM Security Analyzer";
+    root.append(h("main", { class: "login" }, card));
     input.focus();
   }
 
@@ -306,6 +311,8 @@
     { id: "overview", label: "Overview", icon: "overview" },
     { id: "findings", label: "Findings", icon: "alert" },
     { id: "rules", label: "Rules", icon: "rules" },
+    { id: "review", label: "Log review", icon: "brain" },
+    { id: "ai", label: "AI history", icon: "history" },
     { id: "settings", label: "Settings", icon: "settings" },
   ];
 
@@ -338,11 +345,11 @@
     const ai = state.status && state.status.ai;
     const aiTag =
       ai && ai.state === "ready"
-        ? h("span", { class: "ai-tag", title: `AI triage: ${PROVIDERS[ai.provider] ? PROVIDERS[ai.provider].label : ai.provider} · ${ai.model}` }, icon("brain"), "AI")
+        ? h("span", { class: "ai-tag", title: `AI ready: ${PROVIDERS[ai.provider] ? PROVIDERS[ai.provider].label : ai.provider} · ${ai.model}` }, icon("brain"), h("span", { class: "sr-only", text: ", AI ready" }), h("span", { "aria-hidden": "true", text: "AI" }))
         : ai && ai.state === "error"
-          ? h("span", { class: "ai-tag bad", title: `AI triage unavailable: ${ai.message}` }, icon("brain"), "AI")
+          ? h("span", { class: "ai-tag bad", title: `AI unavailable: ${ai.message}` }, icon("brain"), h("span", { class: "sr-only", text: ", AI unavailable" }), h("span", { "aria-hidden": "true", text: "AI" }))
           : null;
-    return h("span", { class: "pill", id: "status-pill" }, h("span", { class: `dot ${info.cls}` }), info.label, aiTag);
+    return h("span", { class: "pill", id: "status-pill", role: "status" }, h("span", { class: `dot ${info.cls}`, "aria-hidden": "true" }), info.label, aiTag);
   }
 
   async function refreshStatus() {
@@ -360,15 +367,17 @@
       "nav",
       { class: "nav", "aria-label": "Main" },
       PAGES.map((p) =>
-        h("a", { href: `#/${p.id}`, class: p.id === current ? "active" : "" }, icon(p.icon), h("span", { text: p.label })),
+        h("a", { href: `#/${p.id}`, class: p.id === current ? "active" : "", "aria-current": p.id === current ? "page" : null }, icon(p.icon), h("span", { text: p.label })),
       ),
     );
+    document.title = `${title} · CLM Security Analyzer`;
     return h(
       "div",
       { class: "shell" },
+      h("a", { class: "skip-link", href: "#content", onclick: (e) => { e.preventDefault(); const m = document.getElementById("content"); if (m) m.focus(); } }, "Skip to content"),
       h(
         "aside",
-        { class: "sidebar" },
+        { class: "sidebar", "aria-label": "Navigation" },
         h(
           "div",
           { class: "brand" },
@@ -380,13 +389,13 @@
           "div",
           { class: "sidebar-foot" },
           statusPill(),
-          h("button", { class: "btn ghost small", onclick: logout }, icon("logout"), "Lock"),
+          h("button", { class: "btn ghost small", type: "button", onclick: logout }, icon("logout"), "Lock"),
           h("div", { class: "faint", text: `v${(state.status && state.status.version) || ""}` }),
         ),
       ),
       h(
         "main",
-        { class: "main" },
+        { class: "main", id: "content", tabindex: -1 },
         h(
           "div",
           { class: "topbar" },
@@ -401,13 +410,23 @@
 
   function mount(node) {
     const root = document.getElementById("app");
+    const hadFocus = root.contains(document.activeElement) && document.activeElement !== document.body;
     clear(root);
     root.append(node);
     window.scrollTo({ top: 0 });
+    // After a navigation, keyboard and screen reader users land on the new page.
+    if (hadFocus || state.navigated) {
+      const main = document.getElementById("content");
+      if (main) main.focus({ preventScroll: true });
+    }
+    state.navigated = false;
   }
 
   function loading(current, title) {
-    mount(shell(current, title, null, null, h("div", { class: "stack" }, h("div", { class: "skeleton" }), h("div", { class: "skeleton" }))));
+    const root = document.getElementById("app");
+    const keep = state.navigated;
+    mount(shell(current, title, null, null, h("div", { class: "stack", "aria-busy": "true" }, h("span", { class: "sr-only", text: "Loading" }), h("div", { class: "skeleton" }), h("div", { class: "skeleton" }))));
+    state.navigated = keep || root.contains(document.activeElement);
   }
 
   function engineBanner() {
@@ -464,9 +483,17 @@
     );
   }
 
+  // Width of a chart in CSS pixels: the SVG coordinates then match the screen, and the
+  // labels keep the interface's text size instead of scaling with the drawing.
+  function chartSize(share, heightRem) {
+    const root = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const page = document.querySelector(".page");
+    const avail = (page ? page.clientWidth : window.innerWidth - 300) * share - root * 2.6;
+    return { W: Math.max(320, Math.round(avail)), H: Math.round(root * heightRem), root };
+  }
+
   function stackedBars(histogram, since, days) {
-    const W = 720;
-    const H = 200;
+    const { W, H } = chartSize(1, 12.5);
     const pad = { l: 34, r: 6, t: 10, b: 24 };
     const byDay = new Map();
     for (let i = 0; i < days; i++) byDay.set(since + i * 86400, {});
@@ -480,7 +507,8 @@
     const ih = H - pad.t - pad.b;
     const bw = (W - pad.l - pad.r) / entries.length;
     const y = (v) => pad.t + ih - (v / max) * ih;
-    const svg = s("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Findings per day and severity" });
+    const total = histogram.reduce((a, r) => a + r.count, 0);
+    const svg = s("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Findings per day and severity over ${days} days: ${total} in total` });
     for (const frac of [0, 0.5, 1]) {
       const v = Math.round(max * frac);
       svg.append(s("line", { class: "gridline", x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v) }), s("text", { x: pad.l - 8, y: y(v) + 3, "text-anchor": "end" }, String(v)));
@@ -511,13 +539,12 @@
   }
 
   function lineChart(series, start, end) {
-    const W = 560;
-    const H = 220;
+    const { W, H } = chartSize(window.innerWidth > 1180 ? 0.44 : 1, 13.75);
     const pad = { l: 40, r: 8, t: 10, b: 24 };
     const max = Math.max(1, ...series.flatMap((sr) => sr.points.map((p) => p[1])));
     const x = (t) => pad.l + ((t - start) / Math.max(1, end - start)) * (W - pad.l - pad.r);
     const y = (v) => pad.t + (H - pad.t - pad.b) * (1 - v / max);
-    const svg = s("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Matches over the last 24 hours" });
+    const svg = s("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Matches over the last 24 hours: ${series.map((sr) => `${sr.label} ${fmtNum(sr.total)}`).join(", ")}` });
     const defs = s("defs");
     svg.append(defs);
     for (const frac of [0, 0.5, 1]) {
@@ -633,7 +660,7 @@
   function findingRow(f, i) {
     const row = h(
       "div",
-      { class: `finding sev-${f.severity}`, style: `animation-delay:${Math.min(i, 12) * 30}ms`, tabindex: 0, role: "button", onclick: () => openFinding(f), onkeydown: (e) => e.key === "Enter" && openFinding(f) },
+      { class: `finding sev-${f.severity}`, style: `animation-delay:${Math.min(i, 12) * 30}ms`, tabindex: 0, role: "button", "aria-label": `${f.severity} finding: ${f.title}${f.group ? `, ${f.group}` : ""}, ${fmtRel(f.detected_at)}${f.triage ? `, AI verdict ${(VERDICTS[f.triage.verdict] || VERDICTS.inconclusive).label}` : ""}`, onclick: () => openFinding(f), onkeydown: (e) => activate(e, () => openFinding(f)) },
       h("span", { class: "bar" }),
       h(
         "div",
@@ -649,12 +676,17 @@
   }
 
   function openFinding(f) {
+    const opener = document.activeElement;
     const close = () => {
       overlay.remove();
       drawer.remove();
       document.removeEventListener("keydown", onKey);
+      if (opener && opener.isConnected) opener.focus();
     };
-    const onKey = (e) => e.key === "Escape" && close();
+    const onKey = (e) => {
+      if (e.key === "Escape") close();
+      else if (e.key === "Tab") trapFocus(e, drawer);
+    };
     document.addEventListener("keydown", onKey);
     const overlay = h("div", { class: "overlay", onclick: close });
     const score = typeof f.score === "number" ? f.score : null;
@@ -666,9 +698,9 @@
     });
     const drawer = h(
       "aside",
-      { class: "drawer", role: "dialog", "aria-modal": "true", "aria-label": "Finding details" },
-      h("div", { class: "row" }, sevChip(f.severity), h("span", { class: "kind" }, icon(KIND_ICON[f.kind] || "info"), f.kind.replace("_", " ")), h("div", { style: "flex:1" }), h("button", { class: "btn ghost small", onclick: close, "aria-label": "Close" }, icon("x"))),
-      h("h2", { text: f.title }),
+      { class: "drawer", role: "dialog", "aria-modal": "true", "aria-labelledby": "drawer-title", tabindex: -1 },
+      h("div", { class: "row" }, sevChip(f.severity), h("span", { class: "kind" }, icon(KIND_ICON[f.kind] || "info"), f.kind.replace("_", " ")), h("div", { style: "flex:1" }), h("button", { class: "btn ghost small", type: "button", onclick: close, "aria-label": "Close details" }, icon("x"))),
+      h("h2", { id: "drawer-title", text: f.title }),
       h("div", { class: "muted", text: f.summary }),
       triageSection(f),
       h(
@@ -695,6 +727,7 @@
       h("section", null, h("h3", { text: `Evidence (${evidence.length})` }), evidence.length ? h("div", { class: "evidence" }, evidence) : h("div", { class: "faint", text: "No sample attached." })),
     );
     document.body.append(overlay, drawer);
+    drawer.focus();
     requestAnimationFrame(() => {
       gauge.style.width = `${score === null ? 0 : Math.min(100, (Math.abs(score) / 10) * 100)}%`;
     });
@@ -702,6 +735,55 @@
 
   function metric(label, value) {
     return h("div", { class: "metric" }, h("div", { class: "stat-label", text: label }), h("div", { class: "v", text: typeof value === "number" ? fmtNum(value) : "—" }));
+  }
+
+  // Enter and Space activate elements that act as buttons.
+  function activate(e, fn) {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      fn();
+    }
+  }
+
+  // Keeps Tab inside an open dialog.
+  function trapFocus(e, container) {
+    const items = [...container.querySelectorAll("a[href], button:not([disabled]), input:not([disabled]):not([hidden]), select, textarea, [tabindex='0']")].filter((el) => el.offsetParent !== null);
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === container)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  // A row of toggle chips with one selected value.
+  function chipGroup(label, options, current, onPick) {
+    const group = h("div", { class: "chips", role: "group", "aria-label": label });
+    for (const [value, text] of options) {
+      group.append(
+        h("button", {
+          type: "button",
+          class: `chip ${value === current ? "on" : ""}`,
+          "aria-pressed": String(value === current),
+          text,
+          onclick: (e) => {
+            group.querySelectorAll(".chip").forEach((c) => {
+              c.classList.remove("on");
+              c.setAttribute("aria-pressed", "false");
+            });
+            e.currentTarget.classList.add("on");
+            e.currentTarget.setAttribute("aria-pressed", "true");
+            onPick(value);
+          },
+        }),
+      );
+    }
+    return group;
   }
 
   function kv(k, v) {
@@ -792,7 +874,7 @@
 
   // ------------------------------------------------------------------- findings
 
-  async function pageFindings() {
+  async function pageFindings(open) {
     loading("findings", "Findings");
     const data = await api("GET", "/api/findings?days=30&limit=1000");
     const all = data.findings || [];
@@ -806,25 +888,21 @@
       if (!shown.length) list.append(emptyState("search", "No finding matches", "Try another filter."));
       else list.append(...shown.slice(0, 300).map(findingRow));
     };
-    const chips = h(
-      "div",
-      { class: "chips" },
-      ["all", ...SEVERITIES].map((sv) =>
-        h("button", {
-          class: `chip ${sv === sev ? "on" : ""}`,
-          text: sv === "all" ? `All (${all.length})` : `${sv} (${all.filter((f) => f.severity === sv).length})`,
-          onclick: (e) => {
-            sev = sv;
-            chips.querySelectorAll(".chip").forEach((c) => c.classList.remove("on"));
-            e.currentTarget.classList.add("on");
-            draw();
-          },
-        }),
-      ),
+    const chips = chipGroup(
+      "Filter by severity",
+      ["all", ...SEVERITIES].map((sv) => [sv, sv === "all" ? `All (${all.length})` : `${sv} (${all.filter((f) => f.severity === sv).length})`]),
+      sev,
+      (v) => {
+        sev = v;
+        draw();
+      },
     );
     const search = h("div", { class: "search" }, icon("search"), h("input", { type: "search", placeholder: "Search title, rule, host, user…", "aria-label": "Search findings", oninput: (e) => { query = e.target.value; draw(); } }));
     draw();
-    mount(shell("findings", "Findings", "Last 30 days, most recent first", refreshButton(pageFindings), [h("div", { class: "toolbar" }, search, chips), list]));
+    mount(shell("findings", "Findings", "Last 30 days, most recent first", refreshButton(() => pageFindings()), [h("div", { class: "toolbar" }, search, chips), list]));
+    const target = open && all.find((f) => f.fingerprint === open);
+    if (target) openFinding(target);
+    else if (open) toast("This finding is no longer recorded (retention)", "bad");
   }
 
   // ---------------------------------------------------------------------- rules
@@ -842,21 +920,14 @@
       if (!shown.length) grid.append(emptyState("rules", "No rule", "Create one, or change the filter."));
       shown.forEach((r, i) => grid.append(ruleCard(r, i)));
     };
-    const chips = h(
-      "div",
-      { class: "chips" },
-      ["all", ...Object.keys(DETECTIONS)].map((t) =>
-        h("button", {
-          class: `chip ${t === type ? "on" : ""}`,
-          text: t === "all" ? "All types" : DETECTIONS[t].label,
-          onclick: (e) => {
-            type = t;
-            chips.querySelectorAll(".chip").forEach((c) => c.classList.remove("on"));
-            e.currentTarget.classList.add("on");
-            draw();
-          },
-        }),
-      ),
+    const chips = chipGroup(
+      "Filter by detection type",
+      ["all", ...Object.keys(DETECTIONS)].map((t) => [t, t === "all" ? "All types" : DETECTIONS[t].label]),
+      type,
+      (v) => {
+        type = v;
+        draw();
+      },
     );
     draw();
     mount(
@@ -900,7 +971,7 @@
     });
     const card = h(
       "div",
-      { class: `card rule ${r.enabled ? "" : "off"}`, style: `animation-delay:${Math.min(i, 16) * 25}ms`, tabindex: 0, role: "button", onclick: () => go(`#/rules/${encodeURIComponent(r.id)}`), onkeydown: (e) => e.key === "Enter" && e.target === card && go(`#/rules/${encodeURIComponent(r.id)}`) },
+      { class: `card rule ${r.enabled ? "" : "off"}`, style: `animation-delay:${Math.min(i, 16) * 25}ms`, tabindex: 0, role: "button", "aria-label": `Edit rule ${r.title}${r.enabled ? "" : " (disabled)"}`, onclick: () => go(`#/rules/${encodeURIComponent(r.id)}`), onkeydown: (e) => activate(e, () => go(`#/rules/${encodeURIComponent(r.id)}`)) },
       h(
         "div",
         { class: "rule-top" },
@@ -959,8 +1030,8 @@
     return h("label", { class: "field" }, h("span", { text: label }), input, help ? h("span", { class: "help", text: help }) : null);
   }
 
-  function select(name, value, options) {
-    const el = h("select", { name, "aria-label": name }, options.map((o) => h("option", { value: o, text: o })));
+  function select(name, value, options, label) {
+    const el = h("select", { name, "aria-label": label || null }, options.map((o) => h("option", { value: o, text: o })));
     el.value = value;
     return el;
   }
@@ -1240,9 +1311,9 @@
       max_retries: num(cfg.clm.max_retries, { min: 0, max: 10 }),
     };
     const stdoutOn = h("input", { type: "checkbox", checked: cfg.stdout.enabled });
-    const stdoutSev = select("stdout_min", cfg.stdout.min_severity, SEVERITIES.slice().reverse());
+    const stdoutSev = select("stdout_min", cfg.stdout.min_severity, SEVERITIES.slice().reverse(), "Minimum severity on stdout");
     const hookOn = h("input", { type: "checkbox", checked: cfg.webhook.enabled });
-    const hookSev = select("webhook_min", cfg.webhook.min_severity, SEVERITIES.slice().reverse());
+    const hookSev = select("webhook_min", cfg.webhook.min_severity, SEVERITIES.slice().reverse(), "Minimum severity for the webhook");
     const hookTimeout = fieldInput("webhook_timeout", cfg.webhook.timeout, { mono: true });
     const hookUrl = h("input", { type: "password", autocomplete: "off", class: "mono", placeholder: cfg.webhook_url_set ? "•••••••• (leave empty to keep)" : "https://hooks.example.com/…", "aria-label": "Webhook URL" });
 
@@ -1345,6 +1416,253 @@
   }
 
 
+  // ----------------------------------------------------------------- log review
+
+  const REVIEW_PRESETS = [
+    ["Security logs", "service_name:security"],
+    ["SSH", "body.message:sshd"],
+    ["Web access", "attributes.log.type:access"],
+    ["Web errors", "attributes.log.type:access AND NOT attributes.status:200"],
+    ["Everything", "*"],
+  ];
+  const REVIEW_WINDOWS = [
+    ["15m", "Last 15 minutes"],
+    ["1h", "Last hour"],
+    ["6h", "Last 6 hours"],
+    ["24h", "Last 24 hours"],
+    ["7d", "Last 7 days"],
+  ];
+  const ASSESSMENTS = {
+    nothing_notable: "Nothing notable",
+    worth_a_look: "Worth a look",
+    suspicious: "Suspicious",
+    likely_malicious: "Likely malicious",
+  };
+
+  function assessmentBadge(a) {
+    return h("span", { class: `assessment ${a}` }, icon("brain"), ASSESSMENTS[a] || a);
+  }
+
+  function providerLabel(p) {
+    return PROVIDERS[p] ? PROVIDERS[p].label : p;
+  }
+
+  function reviewView(r, onQuery) {
+    const tokens = r.input_tokens || r.output_tokens ? ` · ${fmtNum(r.input_tokens || 0)} in / ${fmtNum(r.output_tokens || 0)} out tokens` : "";
+    return h(
+      "div",
+      { class: "review" },
+      h("div", { class: "review-head" }, assessmentBadge(r.assessment), h("span", { class: "faint", text: `${fmtNum(r.observations.length)} observation${r.observations.length === 1 ? "" : "s"}` }), h("div", { class: "spacer" }), h("span", { class: "faint", text: `${fmtDate(r.window_start)} → ${fmtDate(r.window_end)}` })),
+      h("p", { class: "review-summary", text: r.summary }),
+      r.observations.length
+        ? h(
+            "ul",
+            { class: "observations", "aria-label": "Observations" },
+            r.observations.map((o) =>
+              h(
+                "li",
+                { class: `observation sev-${o.severity}` },
+                h("h3", null, sevChip(o.severity), h("span", { text: o.title })),
+                h("p", { text: o.explanation }),
+                o.excerpts.map((x) => h("div", { class: "excerpt", text: x })),
+                o.attack_techniques.length ? h("div", { class: "row", style: "flex-wrap:wrap;gap:6px;margin-top:8px" }, o.attack_techniques.map((t) => h("span", { class: "tag", text: t }))) : null,
+              ),
+            ),
+          )
+        : null,
+      r.suggested_queries.length
+        ? h(
+            "div",
+            null,
+            h("div", { class: "stat-label", text: "Dig further" }),
+            h(
+              "div",
+              { class: "queries" },
+              r.suggested_queries.map((q) => h("div", { class: "query-row" }, h("code", { text: q }), onQuery ? h("button", { class: "btn small", type: "button", onclick: () => onQuery(q), "aria-label": `Review logs matching ${q}` }, icon("play"), "Review") : null)),
+            ),
+          )
+        : null,
+      h("div", { class: "triage-foot" }, `${fmtNum(r.matched)} lines matched · ${fmtNum(r.read)} read · ${fmtNum(r.patterns_sent)} of ${fmtNum(r.patterns)} patterns sent · ${providerLabel(r.provider)} · ${r.model} · effort ${r.effort}${tokens} · ${fmtRel(r.created_at)}`),
+    );
+  }
+
+  async function pageReview() {
+    loading("review", "Log review");
+    const [data, status] = await Promise.all([api("GET", "/api/ai/reviews?limit=20"), api("GET", "/api/status")]);
+    state.status = status;
+    const ready = aiReady();
+    const query = h("input", { id: "review-query", class: "mono", value: REVIEW_PRESETS[0][1], autocomplete: "off", spellcheck: "false", required: true });
+    const windowSel = h("select", { id: "review-window" }, REVIEW_WINDOWS.map(([v, t]) => h("option", { value: v, text: t })));
+    windowSel.value = "1h";
+    const linesSel = h("select", { id: "review-lines" }, [200, 500, 1000].map((n) => h("option", { value: n, text: `${n} lines` })));
+    linesSel.value = "500";
+    const run = h("button", { class: "btn primary", type: "submit", disabled: !ready }, icon("sparkle"), "Review with AI");
+    const result = h("div", { "aria-live": "polite" });
+    const past = h("div", { class: "stack", style: "gap:10px" });
+
+    const drawPast = (reviews) => {
+      clear(past);
+      if (!reviews.length) {
+        past.append(emptyState("brain", "No review yet", ready ? "Pick logs above and ask for a review." : "Enable AI in Settings first."));
+        return;
+      }
+      reviews.forEach((r) =>
+        past.append(
+          h(
+            "details",
+            { class: "past" },
+            h("summary", null, assessmentBadge(r.assessment), h("span", { class: "q", text: r.query }), h("span", { class: "faint", text: `${fmtNum(r.observations.length)} obs. · ${fmtRel(r.created_at)}` })),
+            reviewView(r, (q) => submit(q)),
+          ),
+        ),
+      );
+    };
+    const reviews = data.reviews || [];
+    drawPast(reviews);
+
+    const submit = async (q) => {
+      if (q !== undefined) {
+        query.value = q;
+        query.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      if (!query.value.trim()) {
+        query.focus();
+        return;
+      }
+      await withBusy(run, async () => {
+        clear(result);
+        result.append(h("div", { class: "card triage-card thinking", "aria-busy": "true" }, h("span", { class: "sr-only", text: "Review in progress" }), h("div", { class: "skeleton", style: "height:14px;width:45%" }), h("div", { class: "skeleton", style: "height:12px;width:92%" }), h("div", { class: "skeleton", style: "height:12px;width:80%" }), h("div", { class: "faint", text: "Reading the logs, grouping them, asking the model… this can take a minute." })));
+        try {
+          const r = await api("POST", "/api/ai/reviews", { query: query.value.trim(), window: windowSel.value, max_docs: Number(linesSel.value) });
+          clear(result);
+          result.append(h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", null, icon("brain"), "Review"), h("div", { class: "spacer" }), h("span", { class: "faint mono", text: r.review.query })), reviewView(r.review, (q2) => submit(q2)), h("div", { class: "faint triage-note", text: "Advisory only: written by a language model from log data that attackers can influence. Check before acting." })));
+          reviews.unshift(r.review);
+          drawPast(reviews);
+          refreshStatus();
+        } catch (err) {
+          clear(result);
+          result.append(h("div", { class: "test-result bad", role: "alert" }, icon("alert"), h("div", { text: err.message })));
+        }
+      });
+    };
+
+    const form = h(
+      "form",
+      { class: "card", onsubmit: (e) => { e.preventDefault(); submit(); }, "aria-labelledby": "review-form-title" },
+      h("h2", { id: "review-form-title" }, icon("search"), "Logs to review"),
+      h("p", { class: "hint", text: "The engine reads up to the chosen number of lines, groups lines that only differ by their numbers into patterns, and sends the most frequent and the rarest patterns to the model. Nothing is created or changed: the review is advisory." }),
+      h(
+        "div",
+        { class: "review-form" },
+        h("label", { class: "field wide", for: "review-query" }, h("span", { text: "Query" }), query),
+        h("label", { class: "field", for: "review-window" }, h("span", { text: "Period" }), windowSel),
+        h("label", { class: "field", for: "review-lines" }, h("span", { text: "Lines read, at most" }), linesSel),
+        run,
+      ),
+      h("div", { class: "presets" }, chipGroup("Query presets", REVIEW_PRESETS.map(([label, q]) => [q, label]), query.value, (q) => { query.value = q; })),
+    );
+
+    mount(
+      shell("review", "Log review", "Ask the model what stands out in recent logs", refreshButton(pageReview), [
+        ready
+          ? null
+          : h("div", { class: "banner bad" }, icon("brain"), h("div", null, h("b", { text: "AI is not enabled" }), h("span", { class: "muted", text: " Choose a provider, a model and a key in Settings › AI analysis, with “Send sample log lines” on." })), h("div", { style: "flex:1" }), h("a", { class: "btn", href: "#/settings" }, icon("settings"), "Settings")),
+        form,
+        result,
+        h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", null, icon("history"), "Previous reviews")), past),
+      ]),
+    );
+  }
+
+  // ----------------------------------------------------------------- AI history
+
+  const PURPOSES = {
+    triage: { label: "Finding triage", icon: "alert" },
+    log_review: { label: "Log review", icon: "search" },
+    model_list: { label: "Key test", icon: "key" },
+  };
+  const OUTCOMES = { ok: "Success", error: "Error", skipped: "Skipped (budget)" };
+
+  function fmtDuration(ms) {
+    if (ms < 1000) return `${ms} ms`;
+    return `${nf.format(ms / 1000)} s`;
+  }
+
+  async function pageAiHistory() {
+    loading("ai", "AI history");
+    const data = await api("GET", "/api/ai/calls?days=30&limit=1000");
+    const calls = data.calls || [];
+    let purpose = "all";
+    let outcome = "all";
+    const body = h("tbody");
+    const caption = h("caption");
+    const draw = () => {
+      clear(body);
+      const shown = calls.filter((c) => (purpose === "all" || c.purpose === purpose) && (outcome === "all" || c.outcome === outcome));
+      caption.textContent = `${shown.length} of ${calls.length} calls, most recent first`;
+      if (!shown.length) {
+        body.append(h("tr", null, h("td", { colspan: 8 }, emptyState("history", "No call", calls.length ? "Try another filter." : "AI calls appear here: triages, log reviews and key tests."))));
+        return;
+      }
+      for (const c of shown.slice(0, 1000)) {
+        const p = PURPOSES[c.purpose] || { label: c.purpose, icon: "info" };
+        let subject;
+        if (c.purpose === "triage" && c.subject) subject = h("a", { href: `#/findings/${encodeURIComponent(c.subject)}`, text: c.label || c.subject });
+        else if (c.purpose === "log_review") subject = h("span", { class: "mono", text: c.label || "—" });
+        else subject = h("span", { class: "faint", text: "Model list" });
+        body.append(
+          h(
+            "tr",
+            null,
+            h("td", { style: "white-space:nowrap" }, h("time", { datetime: new Date(c.started_at * 1000).toISOString(), text: fmtDate(c.started_at), title: fmtRel(c.started_at) })),
+            h("td", null, h("span", { class: "purpose" }, icon(p.icon), p.label), h("div", { class: "faint", text: c.trigger === "auto" ? "automatic" : "manual" })),
+            h("td", { class: "subject" }, subject),
+            h("td", null, h("div", { text: providerLabel(c.provider) }), c.model ? h("div", { class: "faint mono", text: `${c.model}${c.effort ? ` · ${c.effort}` : ""}` }) : null),
+            h("td", null, h("span", { class: `outcome ${c.outcome}`, text: OUTCOMES[c.outcome] || c.outcome }), c.error ? h("div", { class: "err", text: c.error }) : null),
+            h("td", { class: "num", text: fmtDuration(c.duration_ms) }),
+            h("td", { class: "num", text: c.input_tokens === null ? "—" : fmtNum(c.input_tokens) }),
+            h("td", { class: "num", text: c.output_tokens === null ? "—" : fmtNum(c.output_tokens) }),
+          ),
+        );
+      }
+    };
+    const filters = h(
+      "div",
+      { class: "toolbar" },
+      chipGroup("Filter by purpose", [["all", "All"], ...Object.entries(PURPOSES).map(([k, v]) => [k, v.label])], purpose, (v) => { purpose = v; draw(); }),
+      chipGroup("Filter by outcome", [["all", "Any outcome"], ...Object.entries(OUTCOMES)], outcome, (v) => { outcome = v; draw(); }),
+    );
+    draw();
+    const t = data.totals;
+    const hour = data.last_hour;
+    const budget = data.max_per_hour;
+    const used = hour.calls - hour.skipped;
+    const bar = h("i");
+    const budgetKpi = h(
+      "div",
+      { class: "card kpi" },
+      h("div", { class: "kpi-label", text: "Last hour" }),
+      h("div", { class: "kpi-value", text: budget ? `${fmtNum(used)} / ${fmtNum(budget)}` : fmtNum(used) }),
+      h("div", { class: "kpi-foot", text: budget ? "calls used of the hourly budget" : "calls (AI not configured)" }),
+      budget ? h("div", { class: `budget ${used >= budget ? "full" : ""}`, role: "progressbar", "aria-label": "Hourly budget used", "aria-valuemin": 0, "aria-valuemax": budget, "aria-valuenow": Math.min(used, budget) }, bar) : null,
+    );
+    bar.style.width = `${budget ? Math.min(100, (used / budget) * 100) : 0}%`;
+    mount(
+      shell("ai", "AI history", "Every call to the AI provider over the last 30 days", refreshButton(pageAiHistory), [
+        h(
+          "div",
+          { class: "kpis" },
+          kpi("Calls · 30 d", fmtNum(t.calls), `${fmtNum(t.errors)} errors · ${fmtNum(t.skipped)} skipped`, null, true),
+          kpi("Input tokens", fmtNum(t.input_tokens), "sent to the provider", null),
+          kpi("Output tokens", fmtNum(t.output_tokens), "generated, reasoning included", null),
+          budgetKpi,
+        ),
+        h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", null, icon("history"), "Calls")), filters, h("div", { class: "table-wrap", tabindex: 0, role: "region", "aria-label": "AI calls" }, h("table", { class: "data" }, caption, h("thead", null, h("tr", null, ["When", "Purpose", "About", "Model", "Outcome", "Duration", "Tokens in", "Tokens out"].map((c, i) => h("th", { scope: "col", class: i >= 5 ? "num" : "", text: c })))), body))),
+        h("p", { class: "faint", text: "The journal keeps what each call was about and how it went, never the prompt or the answer. It follows the storage retention." }),
+      ]),
+    );
+  }
+
   // ---------------------------------------------------------------- AI settings
 
   function aiSettings(cfg) {
@@ -1381,7 +1699,7 @@
       ),
     );
     const auto = h("input", { type: "checkbox", checked: a.auto_triage });
-    const minSev = select("ai_min", a.min_severity, SEVERITIES.slice().reverse());
+    const minSev = select("ai_min", a.min_severity, SEVERITIES.slice().reverse(), "Minimum severity analysed automatically");
     const evidence = h("input", { type: "checkbox", checked: a.include_evidence });
     const perHour = h("input", { type: "number", value: a.max_per_hour, min: 1, max: 1000, "aria-label": "Calls per hour" });
     const timeout = fieldInput("ai_timeout", a.timeout, { mono: true });
@@ -1398,7 +1716,7 @@
       baseUrl.placeholder = { anthropic: "https://api.anthropic.com", openai: "https://api.openai.com", mistral: "https://api.mistral.ai" }[provider];
       vendor.textContent = p.vendor;
       clear(notice);
-      notice.append("Findings — rule, counts, group", evidence.checked ? " and sample log lines" : "", " — are sent to ", vendor, ". Make sure your data policy allows it.");
+      notice.append("Findings — rule, counts, group", evidence.checked ? " and sample log lines" : "", " — are sent to ", vendor, evidence.checked ? ", and log reviews send a digest of the logs you choose" : "; log review stays off without sample lines", ". Make sure your data policy allows it.");
       clear(models);
       clear(out);
     };
@@ -1457,8 +1775,8 @@
     const node = h(
       "div",
       { class: "card ai-card" },
-      h("div", { class: "row", style: "justify-content:space-between;gap:16px;flex-wrap:wrap" }, h("h2", null, icon("brain"), "AI triage", h("span", { class: "badge-new", text: "beta" })), h("label", { class: "switch" }, enabled, h("span", { class: "track" }), "Enabled")),
-      h("p", { class: "hint", text: "A language model reviews each new finding and adds a verdict, a confidence, a short analysis and next steps. Detection stays rule-based: the model never creates, hides or changes a finding." }),
+      h("div", { class: "row", style: "justify-content:space-between;gap:16px;flex-wrap:wrap" }, h("h2", null, icon("brain"), "AI analysis", h("span", { class: "badge-new", text: "beta" })), h("label", { class: "switch" }, enabled, h("span", { class: "track" }), "Enabled")),
+      h("p", { class: "hint", text: "A language model triages new findings (verdict, confidence, analysis, next steps) and reviews logs on demand (Log review). Detection stays rule-based: the model never creates, hides or changes a finding. Every call is listed in AI history." }),
       providerSeg,
       h(
         "div",
@@ -1507,7 +1825,9 @@
     try {
       if (page === "rules" && arg) await pageRuleEditor(arg);
       else if (page === "rules") await pageRules();
-      else if (page === "findings") await pageFindings();
+      else if (page === "findings") await pageFindings(arg);
+      else if (page === "review") await pageReview();
+      else if (page === "ai") await pageAiHistory();
       else if (page === "settings") await pageSettings();
       else await pageOverview();
     } catch (err) {
@@ -1524,7 +1844,10 @@
     render();
   }
 
-  window.addEventListener("hashchange", render);
+  window.addEventListener("hashchange", () => {
+    state.navigated = true;
+    render();
+  });
   if (state.token) boot();
   else renderLogin();
 })();
