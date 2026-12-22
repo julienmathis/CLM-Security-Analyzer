@@ -1,7 +1,7 @@
 # Handoff
 
 Current state of CLM Security Analyzer, for whoever picks it up next. Last update:
-2026-12-09. Requirements: [docs/SPEC.md](docs/SPEC.md). Design:
+2026-12-22. Requirements: [docs/SPEC.md](docs/SPEC.md). Design:
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Decisions: [docs/adr/](docs/adr/README.md).
 
 ## State
@@ -18,7 +18,19 @@ Checks at the time of writing:
 
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo deny check`
   are clean.
-- `cargo test` passes: 96 unit tests and 5 integration tests.
+- `cargo test` passes: 99 unit tests and 5 integration tests.
+
+## What runs now (2026-12-22)
+
+On the original developer's machine the engine runs in Docker (`docker compose up -d`),
+interface on <http://127.0.0.1:8080>, volume `clm-security-analyzer_clm-sa-state`, and
+restarts with Docker. The volume was filled from `data/` (configuration, secrets, rules,
+history), with the paths in `config.toml` changed from `data/` to `/var/lib/clm-sa/`.
+`data/` is now a frozen copy: do not run the local binary on it at the same time, both
+would query CLM and call the AI provider.
+
+The local binary had stopped on 2026-12-22 at 00:05, probably with a reboot, and nothing
+restarted it: 22 hours without detection.
 
 ## Run it locally
 
@@ -78,6 +90,18 @@ On the original developer's machine, port 18080 is taken by another container, h
   most likely the operator. The scheduled review's question about 151.115.121.151
   ("encrypted sessions established") is answered by the logs: no `Accepted` line from it.
 
+## What two weeks of running taught us (2026-12-22)
+
+- 19 of 57 scheduled AI reviews were degenerate: 7 empty (rejected), 12 with the summary
+  "placeholder" (stored as valid). Stand-in answers are now rejected, and the schedule
+  retries by itself. The 12 old reviews are still in the history. If failures stay
+  frequent, raise the effort.
+- `logs.volume.silence` made 49 findings, none a real silence: it now needs a drop to
+  10 % of the usual level ([ADR 0015](docs/adr/0015-ratio-gate-for-silence.md)).
+- Repeated Shellshock attempts (xmrig dropper) from 213.165.70.179 on
+  `almalinux-s-2vcpu-2gb-amd-ams3`. The logs show no execution, which does not prove
+  there was none: check the host for `/tmp/dota3.tar.gz` and `.configrc6`.
+
 ## Next steps, by priority
 
 1. **Real-key test of `OpenAI` and Mistral**: *Test key and load models*, then a triage
@@ -102,9 +126,10 @@ On the original developer's machine, port 18080 is taken by another container, h
 - Editing a rule from the interface rewrites its TOML file, so its comments are lost.
 - Shipped rules are copied to `<data dir>/rules` on first start only. Updating the image
   does not update rules already installed: copy the new files by hand if they were not
-  edited (the local `data/rules` got the tuned `10-linux-auth.toml` and `20-web.toml`, and
-  `40-sigma-web.toml`, `41-sigma-linux.toml`, on 2026-12-09).
-- The local `data/config.toml` has AI enabled (Anthropic, `claude-haiku-5-5`, effort
+  edited (the local rules got the tuned `10-linux-auth.toml` and `20-web.toml`, and
+  `40-sigma-web.toml`, `41-sigma-linux.toml`, on 2026-12-09, and `90-platform.toml` on
+  2026-12-22).
+- The running configuration has AI enabled (Anthropic, `claude-haiku-5-5`, effort
   low, 30 calls per hour, automatic triage from medium) and one scheduled review,
   `security-6h` (`service_name:security`, every 6 hours, 500 lines): about 4 calls and 70
   thousand input tokens a day.

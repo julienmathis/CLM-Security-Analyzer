@@ -20,6 +20,7 @@ accepted: a later record supersedes it and both link to each other.
 | [0012](0012-scheduled-log-reviews.md) | Scheduled log reviews, one period at a time | Accepted |
 | [0013](0013-new-value-word-after-marker.md) | First-seen values taken from the word after a marker | Accepted |
 | [0014](0014-apple-container-on-macos.md) | Apple container as a supported runtime on macOS | Accepted |
+| [0015](0015-ratio-gate-for-silence.md) | A ratio gate to tell silence from a quieter period | Accepted |
 
 New record: copy the template below to `NNNN-short-title.md`, add it to the table.
 

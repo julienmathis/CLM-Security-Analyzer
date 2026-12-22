@@ -49,6 +49,7 @@ seasonality = "weekly" # none | daily | weekly
 direction = "up"       # up | down | both
 sensitivity = 4.0      # robust z-score to fire
 min_count = 10         # ignore spikes below / drops from baselines below this
+max_ratio = 0.1        # optional, drops only: fire at or below 10 % of the usual level
 min_samples = 8        # history needed before firing
 ```
 
@@ -131,6 +132,7 @@ editor shows 24 hours).
 | `web.scan.sensitive_paths` | 19 findings a week, per host | `low`, one finding per host every 6 hours | about 4 a day at most |
 | `web.scan.sensitive_paths.source` (new) | — | per client address, on `attributes.path` | about 9 scanning addresses a week |
 | `web.http.client_errors.anomaly` | could not fire (status in `attributes.status`) | `attributes.status:4*`, localhost left out, `suppress_for = "1h"` | baseline of 5 an hour, bursts up to 570 in 5 minutes |
+| `logs.volume.silence` (2026-12-22) | 49 findings in 12 days, none a silence: the service still logged 15 to 76 % of its usual volume | `max_ratio = 0.1`, `suppress_for = "6h"` | 0 of the 49 would fire; a service that stops still does |
 
 The Sigma-derived rules had no hit in a week but one, a true positive:
 `exec.shell.suspicious_commands` caught a botnet dropper (`wget` and `chmod 777` of a

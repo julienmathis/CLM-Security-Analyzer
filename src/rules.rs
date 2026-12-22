@@ -128,6 +128,10 @@ pub struct AnomalyParams {
     /// Ignore spikes below this count, and drops from baselines below it.
     #[serde(default = "default_min_count")]
     pub min_count: f64,
+    /// Report a drop only when the bucket is at most this share of the baseline
+    /// median (0.1 = 10 %): tells a source going silent from a quieter period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ratio: Option<f64>,
     /// Minimum number of historical samples before the rule can fire.
     #[serde(default = "default_min_samples")]
     pub min_samples: usize,
@@ -317,6 +321,14 @@ fn validate_anomaly(interval: Duration, p: &AnomalyParams) -> Result<(), String>
     }
     if !(p.sensitivity.is_finite() && p.sensitivity > 0.0) {
         return Err("sensitivity must be a positive number".into());
+    }
+    if let Some(ratio) = p.max_ratio {
+        if !(0.0..1.0).contains(&ratio) {
+            return Err("max_ratio must be at least 0 and below 1".into());
+        }
+        if p.direction == Direction::Up {
+            return Err("max_ratio applies to drops: direction must be down or both".into());
+        }
     }
     if p.min_samples < 3 {
         return Err("min_samples must be at least 3".into());
@@ -522,6 +534,28 @@ mod tests {
         assert_eq!(h, r.semantic_hash());
         r.query = "other".into();
         assert_ne!(h, r.semantic_hash());
+    }
+
+    #[test]
+    fn max_ratio_is_checked_and_left_out_when_unset() {
+        let rule = |direction: &str, extra: &str| {
+            toml::from_str::<Rule>(&format!(
+                "id = \"a.b\"\ntitle = \"t\"\nquery = \"*\"\ninterval = \"10m\"\n\
+                 severity = \"low\"\n[detection]\ntype = \"anomaly\"\nbucket = \"10m\"\n\
+                 direction = \"{direction}\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        assert!(rule("down", "max_ratio = 0.1").validate().is_ok());
+        assert!(rule("both", "max_ratio = 0.0").validate().is_ok());
+        assert!(rule("up", "max_ratio = 0.1").validate().is_err());
+        for bad in ["1.0", "-0.1", "nan"] {
+            let r = rule("down", &format!("max_ratio = {bad}"));
+            assert!(r.validate().is_err(), "{bad}");
+        }
+        // Unset, it must not change the semantic hash (stored baselines are kept).
+        let plain = serde_json::to_string(&rule("down", "").detection).unwrap();
+        assert!(!plain.contains("max_ratio"));
     }
 
     #[test]

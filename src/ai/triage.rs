@@ -181,7 +181,7 @@ pub(super) fn one_line(s: &str) -> String {
 pub fn parse_answer(text: &str, usage: Usage, meta: TriageMeta) -> Result<Triage, AiError> {
     let answer: ModelAnswer = serde_json::from_str(strip_fences(text))
         .map_err(|e| AiError::Decode(format!("the answer does not match the schema: {e}")))?;
-    if answer.summary.trim().is_empty() {
+    if is_filler(&answer.summary) {
         return Err(AiError::Decode(
             "the model returned an empty triage: try again, or raise the effort".into(),
         ));
@@ -235,6 +235,14 @@ pub(super) fn clean_text(s: &str, max: usize) -> String {
         .filter(|c| !c.is_control() || *c == '\n')
         .collect();
     crate::clm::model::truncate_chars(cleaned.trim(), max)
+}
+
+/// Whether a text carries no content: empty, punctuation only, or a stand-in word that
+/// small models write to satisfy the schema without answering.
+pub(super) fn is_filler(text: &str) -> bool {
+    const STAND_INS: [&str; 5] = ["placeholder", "todo", "tbd", "n/a", "string"];
+    let core = text.trim_matches(|c: char| !c.is_alphanumeric());
+    core.is_empty() || STAND_INS.iter().any(|w| core.eq_ignore_ascii_case(w))
 }
 
 /// Keeps the well-formed ATT&CK technique ids, upper-cased, without duplicates.
@@ -316,6 +324,29 @@ mod tests {
 
         assert!(parse_answer("{\"verdict\": \"evil\"}", Usage::default(), meta()).is_err());
         assert!(parse_answer("not json", Usage::default(), meta()).is_err());
+    }
+
+    #[test]
+    fn filler_answers_are_rejected() {
+        for text in [
+            "",
+            "  ",
+            "...",
+            "placeholder",
+            " Placeholder. ",
+            "<TODO>",
+            "N/A",
+        ] {
+            assert!(is_filler(text), "{text:?}");
+        }
+        for text in ["Scan of a placeholder page.", "No attack seen.", "攻撃"] {
+            assert!(!is_filler(text), "{text:?}");
+        }
+        let answer = json!({
+            "verdict": "suspicious", "confidence": 50, "summary": "placeholder",
+            "analysis": "placeholder", "recommended_actions": [], "attack_techniques": []
+        });
+        assert!(parse_answer(&answer.to_string(), Usage::default(), meta()).is_err());
     }
 
     #[test]

@@ -28,7 +28,8 @@ window on the live tenant.
 - The answer is schema-constrained and validated like a triage: an assessment
   (`nothing_notable`, `worth_a_look`, `suspicious`, `likely_malicious`), a summary, up
   to 8 observations (title, severity, explanation, up to 3 excerpts, ATT&CK ids) and up
-  to 5 suggested CLM queries. An empty summary is rejected as a degenerate answer.
+  to 5 suggested CLM queries. An empty or stand-in
+  summary ("placeholder") is rejected as a degenerate answer.
 - A review is advisory: it is stored (`log_reviews`) and shown, never turned into a
   finding. Suggested queries are only run when an operator clicks them.
 - Reviews send log lines, so they require `ai.include_evidence = true`, and they share

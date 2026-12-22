@@ -164,7 +164,8 @@ fn evaluate_bucket(past: &[(i64, f64)], ts: i64, x: f64, p: &AnomalyParams) -> O
         && z >= p.sensitivity;
     let drop = matches!(p.direction, Direction::Down | Direction::Both)
         && baseline.median >= p.min_count
-        && z <= -p.sensitivity;
+        && z <= -p.sensitivity
+        && p.max_ratio.is_none_or(|r| x <= r * baseline.median);
     (spike || drop).then_some(AnomalyHit { baseline, z })
 }
 
@@ -183,6 +184,7 @@ mod tests {
             sensitivity: 4.0,
             direction,
             min_count: 10.0,
+            max_ratio: None,
             min_samples: 8,
         }
     }
@@ -258,6 +260,21 @@ mod tests {
         )
         .unwrap();
         assert!(hit.z < -4.0);
+    }
+
+    #[test]
+    fn max_ratio_tells_silence_from_a_quieter_period() {
+        let now = 14 * 86_400 + 10 * 3600;
+        let past = diurnal_history(now);
+        let mut p = params(Direction::Down, Seasonality::Daily);
+        assert!(evaluate_bucket(&past, now, 25.0, &p).is_some());
+        p.max_ratio = Some(0.1);
+        assert!(evaluate_bucket(&past, now, 25.0, &p).is_none());
+        assert!(evaluate_bucket(&past, now, 5.0, &p).is_some());
+        assert!(evaluate_bucket(&past, now, 0.0, &p).is_some());
+        // Spikes of a two-way rule are not concerned.
+        p.direction = Direction::Both;
+        assert!(evaluate_bucket(&past, now, 400.0, &p).is_some());
     }
 
     #[test]
