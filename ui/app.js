@@ -1092,6 +1092,7 @@
         add("direction", "Direction", select("direction", vals.direction, ["up", "down", "both"]), "down catches sources going silent");
         add("sensitivity", "Sensitivity", h("input", { type: "number", min: 0.5, step: 0.5, value: vals.sensitivity }), "Robust z-score that fires");
         add("min_count", "Minimum count", h("input", { type: "number", min: 0, step: "any", value: vals.min_count }), "Ignore tiny spikes");
+        add("max_ratio", "Drop to at most (optional)", h("input", { type: "number", min: 0, max: 0.99, step: "any", value: vals.max_ratio ?? "" }), "For drops: share of the usual level, 0.1 = 10 %");
         add("min_samples", "Minimum samples", h("input", { type: "number", min: 3, step: 1, value: vals.min_samples }), "History needed before firing");
       } else if (detType === "new_value") {
         add("field", "Tracked field", fieldInput("field", vals.field, { mono: true, list: "field-names", placeholder: "attributes.user.name" }), "Each first occurrence becomes a finding");
@@ -1108,6 +1109,7 @@
     const readDetection = () => {
       const out = { type: detType };
       for (const [k, el] of Object.entries(detInputs)) {
+        if (k === "max_ratio" && !el.value.trim()) continue;
         if (el.type === "number") {
           const v = Number(el.value);
           out[k] = ["min_samples", "max_docs"].includes(k) ? Math.round(v) : v;

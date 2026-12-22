@@ -3,11 +3,12 @@
 [[rule]]
 id = "logs.volume.silence"
 title = "A service stopped logging"
-description = "A sharp drop of a service's log volume compared with its usual level: a crashed agent, or an attacker disabling logging to cover their tracks."
+description = "A service logs at most 10 % of its usual volume: a crashed agent, or an attacker disabling logging to cover their tracks. Reminded every 6 hours at most."
 query = "service_name:*"
 group_by = "service_name"
 interval = "10m"
 severity = "high"
+suppress_for = "6h"
 tags = ["attack.defense_evasion", "attack.t1562.001", "attack.t1070"]
 [rule.detection]
 type = "anomaly"
@@ -16,6 +17,7 @@ seasonality = "weekly"
 direction = "down"
 sensitivity = 5.0
 min_count = 20
+max_ratio = 0.1
 
 [[rule]]
 id = "logs.errors.trend"

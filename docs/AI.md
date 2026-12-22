@@ -176,7 +176,8 @@ prompt injection. The defences:
 3. The provider constrains the answer to a JSON schema. The engine parses it again with
    `deny_unknown_fields`, clamps the confidence, bounds every text and list (6 actions and
    8 ATT&CK ids for a triage; 8 observations, 3 excerpts each, 5 queries for a review),
-   drops ids that do not look like `T1234` or `T1234.567`, and rejects an empty answer.
+   drops ids that do not look like `T1234` or `T1234.567`, and rejects an empty
+   or stand-in answer (a summary that only says "placeholder").
 4. The model has no tools and no access to anything; its output is only stored and shown
    as text (no HTML), labelled *advisory*. Suggested queries only run when an operator
    clicks them.
@@ -236,7 +237,7 @@ but the schedules are purged with the retention.
 | "the model declined to answer" | Safety refusal; on Anthropic, fallbacks were tried first. |
 | "AI budget reached" | `max_per_hour` calls in the last hour; wait, or raise it. |
 | "incomplete answer" | The model hit `max_output_tokens`: raise it or lower the effort. |
-| "the model returned an empty review" | A degenerate answer, seen once with a small model at low effort: run it again, or raise the effort. |
+| "the model returned an empty review" | A degenerate answer (empty, or just "placeholder"), frequent with a small model at low effort: 19 of 57 scheduled reviews over two weeks. A scheduled review is retried by itself; otherwise run it again, or raise the effort. |
 | A suggested query fails with HTTP 400 | The model wrote a phrase on `body.message`: keep single words joined with `AND` ([RULES.md](RULES.md)). |
 | A scheduled review shows "enable Send sample log lines" | Reviews send log lines: turn the option on in Settings › AI analysis. |
 | A log review only covers one host or service | The query is too broad for the number of lines: narrow it (`service_name:...`) or read more lines. |

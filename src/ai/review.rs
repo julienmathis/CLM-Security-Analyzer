@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 use super::AiError;
 use super::provider::Usage;
-use super::triage::{clean_techniques, clean_text, encode_for_prompt, one_line, strip_fences};
+use super::triage::{
+    clean_techniques, clean_text, encode_for_prompt, is_filler, one_line, strip_fences,
+};
 use crate::clm::model::truncate_chars;
 use crate::detect::compact_document;
 use crate::finding::Severity;
@@ -314,7 +316,7 @@ pub fn parse_answer(
     let answer: ModelAnswer = serde_json::from_str(strip_fences(text))
         .map_err(|e| AiError::Decode(format!("the answer does not match the schema: {e}")))?;
     let summary = clean_text(&answer.summary, MAX_SUMMARY_CHARS);
-    if summary.is_empty() {
+    if is_filler(&summary) {
         return Err(AiError::Decode(
             "the model returned an empty review: try again, or raise the effort".into(),
         ));
@@ -335,7 +337,7 @@ pub fn parse_answer(
                 .collect(),
             attack_techniques: clean_techniques(&o.attack_techniques, MAX_TECHNIQUES),
         })
-        .filter(|o| !o.title.is_empty())
+        .filter(|o| !is_filler(&o.title))
         .take(MAX_OBSERVATIONS)
         .collect();
     Ok(LogReview {
@@ -490,8 +492,13 @@ mod tests {
             ["body.message:sshd AND body.message:invalid"]
         );
 
+        // As returned by a small model on a live tenant.
         let empty = json!({
-            "assessment": "suspicious", "summary": "  ", "observations": [],
+            "assessment": "suspicious", "summary": "placeholder",
+            "observations": [{
+                "title": "placeholder", "severity": "info", "explanation": "placeholder",
+                "excerpts": [], "attack_techniques": []
+            }],
             "suggested_queries": []
         });
         let scope = ReviewScope {
